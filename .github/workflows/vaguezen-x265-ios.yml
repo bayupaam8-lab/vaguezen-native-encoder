@@ -1,0 +1,210 @@
+name: VagueZen x265 10-bit iOS ARM64
+
+# Manual only. Never runs on a private repository (no accidental paid minutes).
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vaguezen-x265-ios-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout workflow
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and verify x265
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          # Public repository only; no charged runner or third-party service.
+          work="$RUNNER_TEMP/vaguezen-x265"
+          out="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$work" "$out/audit" "$out/lib" "$out/include" "$out/source"
+          exec > >(tee "$out/audit/build.log") 2>&1
+          export LC_ALL=C
+          version=4.3
+          sha=83c53e4c8bbb8f1e33ed59e10a7d621d1d7801ca853910c3eb41f038b8ffb121
+          min=15.0
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          sdkversion=$(xcrun --sdk iphoneos --show-sdk-version)
+          {
+            date -u; uname -a; sw_vers; xcodebuild -version; xcrun --sdk iphoneos clang --version; cmake --version
+            printf 'sdk=%s\nsdk_version=%s\nminimum=%s\nsource_version=%s\nsource_sha256=%s\nworkflow_commit=%s\n' "$sdk" "$sdkversion" "$min" "$version" "$sha" "$GITHUB_SHA"
+          } | tee "$out/audit/toolchain.txt"
+          # Verified official release asset, no moving branch or unverified fallback.
+          archive="$out/source/x265_$version.tar.gz"
+          curl --fail --location --retry 3 --connect-timeout 20 --max-time 300 --proto '=https' --tlsv1.2 \
+            "https://github.com/Multicorewareinc/x265/releases/download/$version/x265_$version.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c -
+          mkdir "$work/src"
+          tar -xzf "$archive" -C "$work/src" --strip-components=1
+          test -f "$work/src/source/CMakeLists.txt"
+          cp "$work/src/COPYING" "$out/source/COPYING"
+          # Conservative baseline: no handwritten assembly, no third-party encoder dependency.
+          cmake -S "$work/src/source" -B "$work/build" -G 'Unix Makefiles' \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$min" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$(xcrun --sdk iphoneos --find clang)" \
+            -DCMAKE_CXX_COMPILER="$(xcrun --sdk iphoneos --find clang++)" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.10 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DHIGH_BIT_DEPTH=ON -DMAIN12=OFF -DEXPORT_C_API=ON \
+            -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DENABLE_ASSEMBLY=OFF \
+            -DENABLE_LIBNUMA=OFF -DENABLE_LIBVMAF=OFF -DENABLE_HDR10_PLUS=OFF \
+            -DENABLE_PIC=ON -DENABLE_TESTS=OFF
+          cmake --build "$work/build" --target x265-static --parallel 3
+          cp "$work/build/libx265.a" "$out/lib/"
+          cp "$work/src/source/x265.h" "$work/build/x265_config.h" "$out/include/"
+          cp "$work/build/CMakeCache.txt" "$work/build/compile_commands.json" "$out/audit/"
+          xcrun lipo -verify_arch arm64 "$out/lib/libx265.a"
+          xcrun lipo -info "$out/lib/libx265.a" | tee "$out/audit/lipo.txt"
+          xcrun nm -gU "$out/lib/libx265.a" > "$out/audit/symbols.txt"
+          # Force-load every archive member to expose unresolved symbols/dependency problems.
+          cat > "$work/link-probe.cpp" <<'CPP'
+          #include <x265.h>
+          int main() {
+              const x265_api* api = x265_api_get(10);
+              if (!api || api->bit_depth != 10) return 1;
+              x265_param* p = x265_param_alloc();
+              if (!p) return 2;
+              x265_param_free(p);
+              return 0;
+          }
+          CPP
+          cp "$work/link-probe.cpp" "$out/audit/"
+          xcrun --sdk iphoneos clang++ -target "arm64-apple-ios$min" -isysroot "$sdk" \
+            -I "$out/include" "$work/link-probe.cpp" -Wl,-force_load,"$out/lib/libx265.a" \
+            -o "$work/link-probe"
+          xcrun otool -l "$work/link-probe" > "$out/audit/link-probe-load-commands.txt"
+          xcodebuild -create-xcframework -library "$out/lib/libx265.a" -headers "$out/include" \
+            -output "$out/Libx265.xcframework"
+          # Run static audit. The iOS link-probe is not executed on macOS.
+          cat > "$work/verify.py" <<'PYVERIFY'
+          """Fail-closed audit of ordinary static Mach-O archives and iOS executables."""
+          import json, struct, pathlib, sys, hashlib, re, plistlib
+          
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+          
+          def version(n):
+              return f'{n >> 16}.{(n >> 8) & 255}.{n & 255}'
+          
+          def vernum(s):
+              a = list(map(int, s.split('.')))
+              a += [0] * (3-len(a))
+              require(len(a)==3 and all(0<=x<=255 for x in a[1:]), 'bad version')
+              return (a[0]<<16)|(a[1]<<8)|a[2]
+          
+          def macho(data, label, kind, sdk, minimum):
+              require(len(data)>=32, label+': truncated Mach-O')
+              magic, cpu, subtype, typ, ncmds, sizeofcmds, flags, reserved = struct.unpack_from('<8I', data)
+              require(magic==0xfeedfacf and cpu==0x0100000c and (subtype&0xffffff)==0, label+': not generic ARM64 Mach-O')
+              require(typ==kind and 32+sizeofcmds<=len(data), label+': wrong file type or corrupt load commands')
+              pos=32; builds=[]
+              for _ in range(ncmds):
+                  require(pos+8<=32+sizeofcmds, label+': truncated command')
+                  cmd,size=struct.unpack_from('<2I',data,pos)
+                  require(size>=8 and size%8==0 and pos+size<=32+sizeofcmds,label+': invalid command size')
+                  if cmd==0x32:
+                      require(size>=24,label+': truncated LC_BUILD_VERSION')
+                      _,_,platform,minos,declared,ntools=struct.unpack_from('<6I',data,pos)
+                      require(size>=24+8*ntools,label+': invalid tool records')
+                      builds.append((platform,minos,declared))
+                  pos+=size
+              require(pos==32+sizeofcmds and len(builds)==1,label+': missing or ambiguous LC_BUILD_VERSION')
+              platform,minos,declared=builds[0]
+              require(platform==2,label+': not physical iOS device (platform 2)')
+              require(minos==minimum,label+': unexpected deployment target '+version(minos))
+              require(declared==sdk or (kind==1 and declared==0),label+': incompatible SDK '+version(declared))
+              return {'name':label,'arch':'arm64','platform':'ios','minimum':version(minos),'sdk':version(declared)}
+          
+          def archive(data):
+              require(data.startswith(b'!<arch>\n'),'not a normal static archive')
+              off=8; strings=b''; entries=[]
+              while off<len(data):
+                  require(off+60<=len(data),'truncated archive header')
+                  hdr=data[off:off+60]; require(hdr[58:60]==b'`\n','invalid archive header')
+                  name=hdr[:16].decode('ascii').strip(); n=int(hdr[48:58].decode('ascii').strip())
+                  start=off+60; end=start+n; require(n>=0 and end<=len(data),'truncated archive member')
+                  body=data[start:end]; off=end+(n%2); require(off<=len(data),'missing archive padding')
+                  if name.startswith('#1/'):
+                      ln=int(name[3:]); require(0<ln<=len(body),'invalid BSD long name'); name=body[:ln].rstrip(b'\0').decode('utf-8'); body=body[ln:]
+                  elif name=='//':
+                      strings=body; continue
+                  elif name.startswith('/') and name[1:].isdigit():
+                      idx=int(name[1:]); require(idx<len(strings),'invalid GNU name offset')
+                      tail=strings[idx:]; stop=tail.find(b'/\n'); require(stop>=0,'invalid GNU name'); name=tail[:stop].decode('utf-8')
+                  elif name not in ('/','/SYM64/'):
+                      name=name.rstrip('/')
+                  if name in ('/','/SYM64/','__.SYMDEF','__.SYMDEF SORTED','__.SYMDEF_64','__.SYMDEF_64 SORTED'): continue
+                  entries.append((name,body))
+              require(off==len(data) and entries,'empty archive or trailing garbage')
+              return entries
+          
+          def audit(lib, exe, sdk, minimum):
+              objects=[macho(b,n,1,sdk,minimum) for n,b in archive(lib)]
+              linked=macho(exe,'link-probe',2,sdk,minimum)
+              return {'object_count':len(objects),'objects':objects,'linked_probe':linked,'sha256_library':hashlib.sha256(lib).hexdigest()}
+          
+          def main():
+              root=pathlib.Path(sys.argv[1]); sdk=vernum(sys.argv[2]); minimum=vernum(sys.argv[3]); work=pathlib.Path(sys.argv[4]);
+              lib=root/'lib/libx265.a'; report=audit(lib.read_bytes(),(work/'link-probe').read_bytes(),sdk,minimum)
+              nm=(root/'audit/symbols.txt').read_text()
+              for pattern in [r'\b_x265_api_get(?:_\d+)?$',r'\b_x265_encoder_open(?:_\d+)?$',r'\b_x265_encoder_encode$',r'\b_x265_param_alloc$',r'\b_x265_encoder_close$']:
+                  require(re.search(pattern,nm,re.M),f'missing defined symbol {pattern}')
+              cache=(root/'audit/CMakeCache.txt').read_text()
+              for k,v in {'HIGH_BIT_DEPTH':'ON','MAIN12':'OFF','EXPORT_C_API':'ON','ENABLE_SHARED':'OFF','ENABLE_CLI':'OFF','ENABLE_ASSEMBLY':'OFF'}.items():
+                  require(re.search(r'^'+k+r':[^=]+='+v+r'$',cache,re.M),f'wrong CMake cache {k}')
+              commands=json.loads((root/'audit/compile_commands.json').read_text())
+              cpp=[x for x in commands if x['file'].endswith(('.cpp','.cc','.cxx'))]
+              require(cpp and all(re.search(r'(?:^|\s)-DX265_DEPTH=10(?:\s|$)',x.get('command',' '.join(x.get('arguments',[])))) for x in cpp),'not all C++ objects use X265_DEPTH=10')
+              info=plistlib.loads((root/'Libx265.xcframework/Info.plist').read_bytes()); libs=info['AvailableLibraries']; require(len(libs)==1,'wrong XCFramework slice count'); sl=libs[0]
+              require(sl['SupportedPlatform']=='ios' and sl['SupportedArchitectures']==['arm64'] and 'SupportedPlatformVariant' not in sl,'wrong XCFramework platform')
+              slice_dir=root/'Libx265.xcframework'/sl['LibraryIdentifier']; require((slice_dir/sl['LibraryPath']).read_bytes()==lib.read_bytes(),'XCFramework archive mismatch')
+              for h in ('x265.h','x265_config.h'):
+                  require((slice_dir/sl['HeadersPath']/h).read_bytes()==(root/'include'/h).read_bytes(),'XCFramework header mismatch '+h)
+              report.update({'status':'PASS_STATIC_BUILD_AND_LINK','runtime_on_iphone':'NOT_TESTED','dolby_vision':'NOT_TESTED','hevc_high_tier_output':'NOT_TESTED','sdk':sys.argv[2],'deployment_target':sys.argv[3],'bit_depth_compile':10,'api_symbols':'PASS','xcframework':'PASS','cpp_compile_units':len(cpp)})
+              (root/'audit/BUILD_RESULT.json').write_text(json.dumps(report,indent=2)+'\n')
+              print(f"PASS: {report['object_count']} ARM64 iOS objects; compile flags; C API; full link; XCFramework")
+          if __name__=='__main__': main()
+          PYVERIFY
+          python3 "$work/verify.py" "$out" "$sdkversion" "$min" "$work"
+          cp "$work/verify.py" "$out/audit/verify.py"
+          cp "$GITHUB_WORKSPACE/.github/workflows/vaguezen-x265-ios.yml" "$out/source/vaguezen-x265-ios.yml"
+          # The live build log is diagnostic only and intentionally excluded from the payload manifest.
+          # Hash every payload file except live build.log; write manifest only after checks pass.
+          python3 - "$out" <<'PYEND'
+          import hashlib,pathlib,sys
+          root=pathlib.Path(sys.argv[1]); manifest=root/'SHA256SUMS.txt'
+          paths=sorted(p for p in root.rglob('*') if p.is_file() and p!=manifest and p!=root/'audit/build.log')
+          with manifest.open('w') as f:
+              for p in paths:
+                  f.write(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.relative_to(root).as_posix()+'\n')
+          PYEND
+          (cd "$out" && shasum -a 256 -c SHA256SUMS.txt)
+          echo 'Static library and link audit PASS. No iPhone runtime or Dolby Vision validation performed.'
+      - name: Upload verified build
+        if: ${{ success() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: VagueZen-x265-4.3-iOS-arm64-10bit
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload failure diagnostics only
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-x265-failure-diagnostics
+          path: dist/audit/
+          if-no-files-found: warn
+          retention-days: 7
