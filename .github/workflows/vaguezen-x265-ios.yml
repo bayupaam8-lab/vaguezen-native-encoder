@@ -40,7 +40,7 @@ jobs:
           } | tee "$out/audit/toolchain.txt"
           # Verified official release asset, no moving branch or unverified fallback.
           archive="$out/source/x265_$version.tar.gz"
-          curl --fail --location --retry 3 --connect-timeout 20 --max-time 300 --proto '=https' --tlsv1.2 \
+          curl --fail --location --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 --proto '=https' --tlsv1.2 \
             "https://github.com/Multicorewareinc/x265/releases/download/$version/x265_$version.tar.gz" -o "$archive"
           printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c -
           mkdir "$work/src"
@@ -64,7 +64,7 @@ jobs:
           cp "$work/build/libx265.a" "$out/lib/"
           cp "$work/src/source/x265.h" "$work/build/x265_config.h" "$out/include/"
           cp "$work/build/CMakeCache.txt" "$work/build/compile_commands.json" "$out/audit/"
-          xcrun lipo -verify_arch arm64 "$out/lib/libx265.a"
+          xcrun lipo "$out/lib/libx265.a" -verify_arch arm64
           xcrun lipo -info "$out/lib/libx265.a" | tee "$out/audit/lipo.txt"
           xcrun nm -gU "$out/lib/libx265.a" > "$out/audit/symbols.txt"
           # Force-load every archive member to expose unresolved symbols/dependency problems.
