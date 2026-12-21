@@ -1,0 +1,218 @@
+name: VagueZen FFmpeg 7.1.5 iOS ARM64 + x265 10-bit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: vaguezen-ffmpeg-ios-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and audit FFmpeg iOS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          #!/bin/bash
+          set -euo pipefail
+          umask 022
+          export LC_ALL=C
+          work="$RUNNER_TEMP/vaguezen-ffmpeg"; out="$GITHUB_WORKSPACE/dist-ffmpeg"
+          mkdir -p "$work" "$out/audit" "$out/source" "$out/probe"
+          exec > >(tee "$out/audit/build.log") 2>&1
+          version=7.1.5
+          ffsha=de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f
+          xzipsha=feced0665e74833a0002bbed7eb69b3b96912ee3c343d22262982a6db9b63fd7
+          xlibsha=ee6da45d48f25430df88286f52dd454db287dca3cce0793f3b45932d04729fda
+          min=15.0
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path); sdkver=$(xcrun --sdk iphoneos --show-sdk-version)
+          { date -u; uname -a; xcodebuild -version; xcrun --sdk iphoneos clang --version; printf 'SDK=%s\nMIN=%s\nFFmpeg=%s\ncommit=%s\n' "$sdkver" "$min" "$version" "$GITHUB_SHA"; } > "$out/audit/toolchain.txt"
+          cat "$out/audit/toolchain.txt"
+          # Use the exact archive produced by successful Build #3, never a moving source or unverified fallback.
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 300 --proto '=https' --proto-redir '=https' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17474661188/zip" -o "$work/x265.zip"
+          printf '%s  %s\n' "$xzipsha" "$work/x265.zip" | shasum -a 256 -c -
+          mkdir "$work/x265"; unzip -q "$work/x265.zip" -d "$work/x265"
+          (cd "$work/x265" && shasum -a 256 -c SHA256SUMS.txt) | tee "$out/audit/x265-checksums.txt"
+          printf '%s  %s\n' "$xlibsha" "$work/x265/lib/libx265.a" | shasum -a 256 -c -
+          xcrun lipo "$work/x265/lib/libx265.a" -verify_arch arm64
+          python3 - "$work/x265" "$sdkver" <<'PYX'
+          import json, pathlib, sys
+          p=pathlib.Path(sys.argv[1]); r=json.loads((p/'audit/BUILD_RESULT.json').read_text())
+          assert r['status']=='PASS_STATIC_BUILD_AND_LINK' and r['bit_depth_compile']==10 and r['object_count']==52
+          assert r['deployment_target']=='15.0' and r['sdk']=='18.5'
+          assert tuple(map(int,sys.argv[2].split('.'))) >= (18,5), 'current SDK older than x265 build'
+          assert (p/'lib/libx265.a').read_bytes()==(p/'Libx265.xcframework/ios-arm64/libx265.a').read_bytes()
+          PYX
+          cp "$work/x265/audit/BUILD_RESULT.json" "$out/audit/x265-original-build-result.json"
+          cp "$work/x265/source/x265_4.3.tar.gz" "$out/source/"
+          cp "$work/x265/source/COPYING" "$out/source/x265-COPYING"
+          cp "$work/x265/source/vaguezen-x265-ios.yml" "$out/source/x265-build.yml"
+          # Release SHA256 is pinned to Debian's published upstream source hash.
+          archive="$out/source/ffmpeg-$version.tar.xz"
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 300 --proto '=https' --proto-redir '=https' "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz" -o "$archive"
+          printf '%s  %s\n' "$ffsha" "$archive" | shasum -a 256 -c -
+          mkdir "$work/src"; tar -xJf "$archive" -C "$work/src" --strip-components=1
+          cp "$work/src/COPYING.GPLv2" "$out/source/FFmpeg-COPYING.GPLv2"
+          # Isolate pkg-config so host/Homebrew codec libraries cannot leak into the iOS build.
+          mkdir -p "$work/pc" "$work/install"
+          cat > "$work/pc/x265.pc" <<PC
+          prefix=$work/x265
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: x265
+          Description: VagueZen pinned iOS arm64 x265 10-bit
+          Version: 4.3
+          Libs: -L\${libdir} -lx265
+          Libs.private: -lc++
+          Cflags: -I\${includedir}
+          PC
+          export PKG_CONFIG_LIBDIR="$work/pc" PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR=
+          pkg-config --static --cflags --libs x265 | tee "$out/audit/pkg-config-x265.txt"
+          cc=$(xcrun --sdk iphoneos --find clang); cxx=$(xcrun --sdk iphoneos --find clang++)
+          flags="-target arm64-apple-ios$min -isysroot $sdk"
+          cd "$work/src"
+          ./configure --prefix="$work/install" --target-os=darwin --arch=aarch64 --enable-cross-compile \
+            --cc="$cc" --cxx="$cxx" --ar="$(xcrun --find ar)" --ranlib="$(xcrun --find ranlib)" --nm="$(xcrun --find nm)" \
+            --sysroot="$sdk" --extra-cflags="$flags" --extra-cxxflags="$flags" --extra-ldflags="$flags" --extra-libs=-lc++ \
+            --pkg-config="$(command -v pkg-config)" --pkg-config-flags=--static \
+            --enable-gpl --enable-libx265 --enable-videotoolbox --enable-zlib --enable-pthreads --enable-static --disable-shared \
+            --disable-autodetect --disable-asm --enable-pic --disable-doc --disable-debug --disable-stripping --disable-ffplay --disable-network
+          cp config.h config_components.h ffbuild/config.mak "$out/audit/"
+          cp ffbuild/config.log "$out/audit/"
+          # Fail closed before compiling if the required engine components are missing.
+          python3 - "$out/audit/config_components.h" <<'PYCOMP'
+          import pathlib, re, sys
+          s=pathlib.Path(sys.argv[1]).read_text()
+          need=['LIBX265_ENCODER','HEVC_VIDEOTOOLBOX_ENCODER','HEVC_DECODER','MOV_DEMUXER','MOV_MUXER','GBLUR_FILTER','LUT2_FILTER','SIDEDATA_FILTER','SPLIT_FILTER','FORMAT_FILTER','SCALE_FILTER','CROP_FILTER','EXTRACTPLANES_FILTER','PNG_ENCODER','IMAGE2_MUXER','FILE_PROTOCOL','NULL_MUXER','TESTSRC2_FILTER','LAVFI_INDEV','FILTER_UNITS_BSF']
+          for n in need:
+              assert re.search(r'^#define CONFIG_'+n+r' 1$',s,re.M), 'missing required component '+n
+          print('PASS configure components',len(need))
+          PYCOMP
+          make -j3
+          make install
+          cp "$work/install/bin/ffmpeg" "$work/install/bin/ffprobe" "$out/probe/"
+          # These CLI binaries are link proofs, not installable a-Shell commands.
+          for tool in ffmpeg ffprobe; do
+            xcrun lipo "$out/probe/$tool" -verify_arch arm64
+            xcrun otool -L "$out/probe/$tool" > "$out/audit/$tool-dependencies.txt"
+            xcrun otool -l "$out/probe/$tool" > "$out/audit/$tool-load-commands.txt"
+            xcrun nm -gU "$out/probe/$tool" > "$out/audit/$tool-symbols.txt"
+          done
+          # Make one static framework for future application integration (not a drop-in ios_system command framework).
+          mkdir -p "$out/lib" "$out/include"
+          cp -R "$work/install/include/." "$out/include/"
+          cp "$work/x265/include/"*.h "$out/include/"
+          libs=("$work/install/lib/"*.a "$work/x265/lib/libx265.a")
+          test "${#libs[@]}" -ge 8
+          xcrun libtool -static -o "$out/lib/libVagueZenMedia.a" "${libs[@]}"
+          xcrun lipo "$out/lib/libVagueZenMedia.a" -verify_arch arm64
+          xcrun nm -gU "$out/lib/libVagueZenMedia.a" > "$out/audit/combined-symbols.txt"
+          xcodebuild -create-xcframework -library "$out/lib/libVagueZenMedia.a" -headers "$out/include" -output "$out/VagueZenMedia.xcframework"
+          # A separate application-link probe verifies the merged archive and link dependencies.
+          export PKG_CONFIG_LIBDIR="$work/install/lib/pkgconfig:$work/pc"
+          pkg-config --static --libs libavdevice libavfilter libavformat libavcodec libswscale libswresample libavutil > "$out/audit/app-link-flags.txt"
+          cat > "$out/probe/app-link-probe.cpp" <<'CPP'
+          extern "C" {
+          #include <libavcodec/avcodec.h>
+          #include <libavcodec/bsf.h>
+          #include <libavfilter/avfilter.h>
+          #include <libavformat/avformat.h>
+          #include <x265.h>
+          }
+          int main() {
+              if (!avcodec_find_encoder_by_name("libx265") || !avcodec_find_encoder_by_name("hevc_videotoolbox")) return 1;
+              const x265_api *api=x265_api_get(10);
+              if (!api || api->bit_depth!=10) return 2;
+              x265_param *p=api->param_alloc(); if (!p) return 3;
+              api->param_default(p); int rc=api->param_parse(p,"high-tier","1"); api->param_free(p); if (rc) return 4;
+              const char *filters[]={"format","sidedata","split","gblur","lut2","crop","extractplanes","scale"};
+              for (const char *name: filters) if (!avfilter_get_by_name(name)) return 5;
+              if (!av_bsf_get_by_name("filter_units") || !av_find_input_format("mov") || !av_guess_format("mov",nullptr,nullptr)) return 6;
+              return 0;
+          }
+          CPP
+          python3 - "$out" "$cxx" "$sdk" "$min" <<'PYLINK'
+          import pathlib,sys,shlex,subprocess
+          out=pathlib.Path(sys.argv[1]); cxx,sdk,minimum=sys.argv[2:]
+          flags=shlex.split((out/'audit/app-link-flags.txt').read_text())
+          flags=[f for f in flags if f not in ['-lavdevice','-lavfilter','-lavformat','-lavcodec','-lswscale','-lswresample','-lavutil','-lx265']]
+          assert not any('/opt/homebrew' in f or '/usr/local' in f for f in flags), 'host path in application dependencies'
+          cmd=[cxx,'-target','arm64-apple-ios'+minimum,'-isysroot',sdk,'-std=c++11','-I',str(out/'include'),str(out/'probe/app-link-probe.cpp'),str(out/'lib/libVagueZenMedia.a'),*flags,'-lc++','-o',str(out/'probe/app-link-probe')]
+          subprocess.run(cmd,check=True)
+          PYLINK
+          xcrun otool -L "$out/probe/app-link-probe" > "$out/audit/app-probe-dependencies.txt"
+          xcrun otool -l "$out/probe/app-link-probe" > "$out/audit/app-probe-load-commands.txt"
+          # Verify every archive object and all linked executables, reusing the known x265 audit implementation.
+          python3 - "$out" "$work/x265" "$sdkver" "$min" <<'PYVERIFY'
+          import pathlib,sys,hashlib,plistlib,json,re,importlib.util
+          out,x=map(pathlib.Path,sys.argv[1:3]); sdkver,minimum=sys.argv[3:]; spec=importlib.util.spec_from_file_location('x265audit',x/'audit/verify.py'); v=importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+          lib=out/'lib/libVagueZenMedia.a'; data=lib.read_bytes(); sdk=v.vernum(sdkver); mn=v.vernum(minimum); oldsdk=v.vernum('18.5')
+          objects=[]
+          for name,b in v.archive(data):
+              try: obj=v.macho(b,name,1,sdk,mn)
+              except ValueError:
+                  if sdk==oldsdk: raise
+                  obj=v.macho(b,name,1,oldsdk,mn)
+              objects.append(obj)
+          for name in ['ffmpeg','ffprobe','app-link-probe']:
+              v.macho((out/'probe'/name).read_bytes(),name,2,sdk,mn)
+          for p in [out/'audit/ffmpeg-dependencies.txt',out/'audit/ffprobe-dependencies.txt',out/'audit/app-probe-dependencies.txt']:
+              for line in p.read_text().splitlines()[1:]:
+                  dep=line.strip().split(' (',1)[0]
+                  assert dep.startswith(('/System/Library/','/usr/lib/')), 'unexpected dependency '+dep
+          symbols=(out/'audit/ffmpeg-symbols.txt').read_text()
+          for pat in [r'\b_x265_api_get(?:_\d+)?$',r'\b_ff_libx265_encoder$',r'\b_ff_hevc_videotoolbox_encoder$']:
+              assert re.search(pat,symbols,re.M), 'missing linked symbol '+pat
+          info=plistlib.loads((out/'VagueZenMedia.xcframework/Info.plist').read_bytes()); sl=info['AvailableLibraries']; assert len(sl)==1
+          s=sl[0]; assert s['SupportedArchitectures']==['arm64'] and s['SupportedPlatform']=='ios' and 'SupportedPlatformVariant' not in s
+          base=out/'VagueZenMedia.xcframework'/s['LibraryIdentifier']; assert (base/s['LibraryPath']).read_bytes()==data
+          for h in (out/'include').rglob('*'):
+              if h.is_file(): assert (base/s['HeadersPath']/h.relative_to(out/'include')).read_bytes()==h.read_bytes()
+          report={'status':'PASS_CROSS_COMPILE_AND_STATIC_LINK','sdk':sdkver,'minimum':minimum,'object_count':len(objects),'objects':objects,'x265_baseline_sha256':hashlib.sha256((x/'lib/libx265.a').read_bytes()).hexdigest(),'combined_sha256':hashlib.sha256(data).hexdigest(),'libx265_encoder':'LINKED','videotoolbox_encoder':'LINKED','v2_required_components':'CONFIGURED','xcframework':'STATIC_LINKED','iphone_runtime':'NOT_TESTED','high_tier_output':'NOT_TESTED','dolby_vision':'NOT_TESTED','ios_system_command_framework':'NOT_BUILT','ashell_runtime':'NOT_TESTED'}
+          (out/'audit/BUILD_RESULT.json').write_text(json.dumps(report,indent=2)+'\n'); print('PASS cross-compile, static linking and archive audit',len(objects))
+          PYVERIFY
+          cp "$GITHUB_WORKSPACE/.github/workflows/vaguezen-ffmpeg-ios.yml" "$out/source/"
+          # Preserve the exact filter reference (generated from the existing V2.0 engine).
+          cat > "$out/audit/V2_FILTERS.json" <<'PYFILTERS'
+          {
+            "source_sha256": "638f598afa14d3742fd62b353c6a1698e1ac14da0d40a298d4ad81eec9c9022d",
+            "graphs": {
+              "soft": "[0:v:0]format=yuv420p10le,sidedata=mode=delete:type=DOVI_RPU_BUFFER,sidedata=mode=delete:type=DOVI_METADATA,split=3[orig][m0][m1];[m1]gblur=sigma=2.4:steps=2:planes=1[mb];[m0][mb]lut2=c0='clip(x+clip(round(0.25*sgn(x-y)*max(abs(x-y)-3,0)*clip((112-abs(x-y))/80,0,1)),-8,8),0,1023)':c1=x:c2=x:shortest=1[mid];[mid]split=2[f0][f1];[f1]gblur=sigma=0.75:steps=2:planes=1[fb];[f0][fb]lut2=c0='clip(x+clip(round(0.65*sgn(x-y)*max(abs(x-y)-2,0)*clip((100-abs(x-y))/64,0,1)),-16,16),0,1023)':c1=x:c2=x:shortest=1[sharp];[orig][sharp]lut2=c0='clip(x+round(clip(y-x,-20,20)*min(clip((x-64)/64,0,1),clip((940-x)/56,0,1))),min(x,64),max(x,940))':c1=x:c2=x:shortest=1[v]",
+              "balanced": "[0:v:0]format=yuv420p10le,sidedata=mode=delete:type=DOVI_RPU_BUFFER,sidedata=mode=delete:type=DOVI_METADATA,split=3[orig][m0][m1];[m1]gblur=sigma=2.4:steps=2:planes=1[mb];[m0][mb]lut2=c0='clip(x+clip(round(0.45*sgn(x-y)*max(abs(x-y)-3,0)*clip((112-abs(x-y))/80,0,1)),-16,16),0,1023)':c1=x:c2=x:shortest=1[mid];[mid]split=2[f0][f1];[f1]gblur=sigma=0.75:steps=2:planes=1[fb];[f0][fb]lut2=c0='clip(x+clip(round(1.15*sgn(x-y)*max(abs(x-y)-2,0)*clip((100-abs(x-y))/64,0,1)),-28,28),0,1023)':c1=x:c2=x:shortest=1[sharp];[orig][sharp]lut2=c0='clip(x+round(clip(y-x,-36,36)*min(clip((x-64)/64,0,1),clip((940-x)/56,0,1))),min(x,64),max(x,940))':c1=x:c2=x:shortest=1[v]",
+              "strong": "[0:v:0]format=yuv420p10le,sidedata=mode=delete:type=DOVI_RPU_BUFFER,sidedata=mode=delete:type=DOVI_METADATA,split=3[orig][m0][m1];[m1]gblur=sigma=2.4:steps=2:planes=1[mb];[m0][mb]lut2=c0='clip(x+clip(round(0.65*sgn(x-y)*max(abs(x-y)-3,0)*clip((112-abs(x-y))/80,0,1)),-24,24),0,1023)':c1=x:c2=x:shortest=1[mid];[mid]split=2[f0][f1];[f1]gblur=sigma=0.75:steps=2:planes=1[fb];[f0][fb]lut2=c0='clip(x+clip(round(1.55*sgn(x-y)*max(abs(x-y)-2,0)*clip((100-abs(x-y))/64,0,1)),-40,40),0,1023)':c1=x:c2=x:shortest=1[sharp];[orig][sharp]lut2=c0='clip(x+round(clip(y-x,-48,48)*min(clip((x-64)/64,0,1),clip((940-x)/56,0,1))),min(x,64),max(x,940))':c1=x:c2=x:shortest=1[v]",
+              "control": "[0:v:0]format=yuv420p10le,sidedata=mode=delete:type=DOVI_RPU_BUFFER,sidedata=mode=delete:type=DOVI_METADATA[v]"
+            }
+          }
+          PYFILTERS
+          python3 - "$out" <<'PYHASH'
+          import pathlib,hashlib,sys
+          out=pathlib.Path(sys.argv[1]); manifest=out/'SHA256SUMS.txt'; paths=sorted(p for p in out.rglob('*') if p.is_file() and p!=manifest and p!=out/'audit/build.log')
+          manifest.write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.relative_to(out).as_posix()+'\n' for p in paths))
+          PYHASH
+          (cd "$out" && shasum -a 256 -c SHA256SUMS.txt)
+          echo 'PASS static build; device and ios_system command integration remain untested.'
+      - name: Upload verified static integration
+        if: ${{ success() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-FFmpeg-7.1.5-iOS-arm64-x265-10bit
+          path: dist-ffmpeg/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload diagnostics on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-FFmpeg-failure-diagnostics
+          path: dist-ffmpeg/audit/
+          if-no-files-found: warn
+          retention-days: 7
