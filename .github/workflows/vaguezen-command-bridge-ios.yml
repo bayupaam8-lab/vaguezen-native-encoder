@@ -1,0 +1,264 @@
+name: VagueZen Stage B - ios_system command bridge
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: vaguezen-stage-b-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Link and audit isolated diagnostic command
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          export LC_ALL=C
+          work="$RUNNER_TEMP/vaguezen-bridge"; out="$GITHUB_WORKSPACE/dist-bridge"
+          mkdir -p "$work" "$out/audit" "$out/source" "$out/registration"
+          exec > >(tee "$out/audit/build.log") 2>&1
+          min=15.0
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          sdkver=$(xcrun --sdk iphoneos --show-sdk-version)
+          { date -u; xcodebuild -version; xcrun --sdk iphoneos clang++ --version; printf 'SDK=%s\nMIN=%s\ncommit=%s\n' "$sdkver" "$min" "$GITHUB_SHA"; } > "$out/audit/toolchain.txt"
+          cat "$out/audit/toolchain.txt"
+          # Exact previously successful Stage A. No recompilation of FFmpeg or x265.
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 600 --proto '=https' --proto-redir '=https' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17491446013/zip" -o "$work/stage-a.zip"
+          printf '%s  %s\n' f7ff745450173892ac4ff9b3400e940b3a2dc06b369fda5a1b914dbfa320231c "$work/stage-a.zip" | shasum -a 256 -c -
+          mkdir "$work/stage-a"; unzip -q "$work/stage-a.zip" -d "$work/stage-a"
+          a="$work/stage-a"
+          (cd "$a" && shasum -a 256 -c SHA256SUMS.txt) > "$out/audit/stage-a-checksums.txt"
+          printf '%s  %s\n' 362c20ad0e899698605ff95f91c844000cdb052a9c577ec5e9165d99c34f2bf4 "$a/lib/libVagueZenMedia.a" | shasum -a 256 -c -
+          python3 - "$a" "$sdkver" "$out" <<'PYBASE'
+          import json, pathlib, sys
+          p=pathlib.Path(sys.argv[1]); r=json.loads((p/'audit/BUILD_RESULT.json').read_text())
+          assert r['status']=='PASS_CROSS_COMPILE_AND_STATIC_LINK' and r['object_count']==2001
+          assert r['libx265_encoder']==r['videotoolbox_encoder']=='LINKED'
+          assert tuple(map(int,sys.argv[2].split('.'))) >= (18,5)
+          assert r['combined_sha256']=='362c20ad0e899698605ff95f91c844000cdb052a9c577ec5e9165d99c34f2bf4'
+          (pathlib.Path(sys.argv[3])/'audit/stage-a-result.json').write_text(json.dumps({k:v for k,v in r.items() if k!='objects'},indent=2)+'\n')
+          PYBASE
+          # Match the ios_system version pinned by the upstream FFmpeg framework recipe.
+          iosver=v3.0.5
+          url="https://github.com/holzschu/ios_system/releases/download/$iosver"
+          for f in ios_system.xcframework.zip ios_error.h; do
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 300 --proto '=https' --proto-redir '=https' "$url/$f" -o "$work/$f"
+          done
+          printf '%s  %s\n' d429e68102926f58bedd8e8b7105dcd169478cd6da1cef494a5f468482d1c8f5 "$work/ios_system.xcframework.zip" 51d46b912eb30399cbb5c36c8c8f15eb1a44adcfc9ee581304ac9d3739a84716 "$work/ios_error.h" | shasum -a 256 -c -
+          grep -q 'thread_stdout' "$work/ios_error.h"; grep -q 'thread_stderr' "$work/ios_error.h"
+          mkdir "$work/ios-system"; unzip -q "$work/ios_system.xcframework.zip" -d "$work/ios-system"
+          # Resolve device slice using Info.plist, never choose a simulator by directory name alone.
+          fw=$(python3 - "$work/ios-system" <<'PYSLICE'
+          import pathlib,plistlib,sys
+          root=pathlib.Path(sys.argv[1]); xs=list(root.rglob('ios_system.xcframework/Info.plist')); assert len(xs)==1
+          x=xs[0]; data=plistlib.loads(x.read_bytes()); s=[v for v in data['AvailableLibraries'] if v['SupportedPlatform']=='ios' and 'SupportedPlatformVariant' not in v and 'arm64' in v['SupportedArchitectures']]; assert len(s)==1
+          f=x.parent/s[0]['LibraryIdentifier']/s[0]['LibraryPath']; assert f.name=='ios_system.framework' and (f/'ios_system').is_file();print(f)
+          PYSLICE
+          )
+          xcrun lipo "$fw/ios_system" -verify_arch arm64
+          xcrun otool -D "$fw/ios_system" | tee "$out/audit/ios-system-install-name.txt"
+          xcrun nm -gU "$fw/ios_system" > "$out/audit/ios-system-symbols.txt"
+          grep -E '[[:space:]]_thread_stdout$' "$out/audit/ios-system-symbols.txt"
+          grep -E '[[:space:]]_thread_stderr$' "$out/audit/ios-system-symbols.txt"
+          # This command uses explicit thread streams and returns a status; it does not invoke CLI main().
+          cat > "$work/bridge.cpp" <<'CPPBRIDGE'
+          // SPDX-License-Identifier: GPL-2.0-or-later
+          // Diagnostic command only. No user files, process exits or shell subprocesses.
+          #include <cstdio>
+          #include <cstring>
+          #include <cstdint>
+          #include <memory>
+          #include <algorithm>
+          extern "C" {
+          #include <libavcodec/avcodec.h>
+          #include <libavcodec/bsf.h>
+          #include <libavfilter/avfilter.h>
+          #include <libavfilter/buffersrc.h>
+          #include <libavfilter/buffersink.h>
+          #include <libavformat/avformat.h>
+          #include <libavutil/opt.h>
+          #include <libavutil/frame.h>
+          #include <libavutil/error.h>
+          #ifndef VZ_HOST_TEST
+          #include <x265.h>
+          #endif
+          }
+          #include "graphs.h"
+          #ifndef VZ_HOST_TEST
+          extern "C" {
+          extern __thread FILE *thread_stdout;
+          extern __thread FILE *thread_stderr;
+          }
+          #endif
+          namespace {
+          struct FrameDel {void operator()(AVFrame *p) const {av_frame_free(&p);}};
+          struct GraphDel {void operator()(AVFilterGraph *p) const {avfilter_graph_free(&p);}};
+          struct CodecDel {void operator()(AVCodecContext *p) const {avcodec_free_context(&p);}};
+          struct PacketDel {void operator()(AVPacket *p) const {av_packet_free(&p);}};
+          using Frame=std::unique_ptr<AVFrame,FrameDel>;
+          using Graph=std::unique_ptr<AVFilterGraph,GraphDel>;
+          using Codec=std::unique_ptr<AVCodecContext,CodecDel>;
+          using Packet=std::unique_ptr<AVPacket,PacketDel>;
+          Frame sample(){
+              Frame f(av_frame_alloc()); if(!f)return {};
+              f->format=AV_PIX_FMT_YUV420P10LE; f->width=128; f->height=128; f->pts=0;
+              f->color_range=AVCOL_RANGE_MPEG; f->color_primaries=AVCOL_PRI_BT2020;
+              f->color_trc=AVCOL_TRC_ARIB_STD_B67; f->colorspace=AVCOL_SPC_BT2020_NCL;
+              if(av_frame_get_buffer(f.get(),32)<0)return {};
+              for(int p=0;p<3;p++)for(int y=0;y<(p?64:128);y++){
+                  auto *row=reinterpret_cast<uint16_t*>(f->data[p]+y*f->linesize[p]);
+                  for(int x=0;x<(p?64:128);x++)row[x]=p?512:static_cast<uint16_t>(400+((x+y)%16)*5);
+              }
+              return f;
+          }
+          int graph_test(const char *desc){
+              Graph g(avfilter_graph_alloc()); if(!g)return -1; g->nb_threads=1;
+              AVFilterContext *src=nullptr,*sink=nullptr;
+              char args[128]; std::snprintf(args,sizeof(args),"video_size=128x128:pix_fmt=%d:time_base=1/60:pixel_aspect=1/1:colorspace=bt2020nc:range=tv",AV_PIX_FMT_YUV420P10LE);
+              if(avfilter_graph_create_filter(&src,avfilter_get_by_name("buffer"),"input",args,nullptr,g.get())<0)return -2;
+              if(avfilter_graph_create_filter(&sink,avfilter_get_by_name("buffersink"),"output",nullptr,nullptr,g.get())<0)return -3;
+              AVFilterInOut *in=avfilter_inout_alloc(),*out=avfilter_inout_alloc();
+              if(!in||!out){avfilter_inout_free(&in);avfilter_inout_free(&out);return -4;}
+              out->name=av_strdup("0:v:0");out->filter_ctx=src;out->pad_idx=0;
+              in->name=av_strdup("v");in->filter_ctx=sink;in->pad_idx=0;
+              int rc=(out->name&&in->name)?avfilter_graph_parse_ptr(g.get(),desc,&in,&out,nullptr):-1;
+              bool dangling=in||out; avfilter_inout_free(&in);avfilter_inout_free(&out);
+              if(rc<0||dangling||avfilter_graph_config(g.get(),nullptr)<0)return -5;
+              Frame f=sample(),r(av_frame_alloc());if(!f||!r)return -6;
+              if(av_buffersrc_add_frame_flags(src,f.get(),AV_BUFFERSRC_FLAG_KEEP_REF)<0||av_buffersrc_add_frame_flags(src,nullptr,0)<0)return -7;
+              if(av_buffersink_get_frame(sink,r.get())<0||r->format!=AV_PIX_FMT_YUV420P10LE||r->width!=128||r->height!=128)return -8;
+              for(int p=1;p<3;p++)for(int y=0;y<64;y++)if(std::memcmp(r->data[p]+y*r->linesize[p],f->data[p]+y*f->linesize[p],128)!=0)return -9;
+              return 0;
+          }
+          int encode_test(){
+              const AVCodec *enc=avcodec_find_encoder_by_name("libx265"),*dec=avcodec_find_decoder(AV_CODEC_ID_HEVC);
+              if(!enc||!dec)return -1;
+              Codec e(avcodec_alloc_context3(enc)),d(avcodec_alloc_context3(dec)); Frame f=sample(),decoded(av_frame_alloc());Packet p(av_packet_alloc());
+              if(!e||!d||!f||!decoded||!p)return -2;
+              e->width=e->height=128; e->pix_fmt=AV_PIX_FMT_YUV420P10LE;e->time_base={1,60}; e->framerate={60,1};
+              e->color_range=f->color_range;e->color_primaries=f->color_primaries;e->color_trc=f->color_trc;e->colorspace=f->colorspace;
+              e->thread_count=1;d->thread_count=1;e->gop_size=1;e->max_b_frames=0;
+              AVDictionary *opts=nullptr; av_dict_set(&opts,"preset","ultrafast",0);av_dict_set(&opts,"tune","zerolatency",0);
+              av_dict_set(&opts,"x265-params","pools=none:frame-threads=1:log-level=error:high-tier=1:repeat-headers=1",0);
+              int rc=avcodec_open2(e.get(),enc,&opts); bool unused=opts!=nullptr;av_dict_free(&opts);
+              if(rc<0||unused||avcodec_open2(d.get(),dec,nullptr)<0)return -3;
+              if(avcodec_send_frame(e.get(),f.get())<0)return -4;
+              int frames=0;
+              auto drain_decode=[&](){int q;while((q=avcodec_receive_frame(d.get(),decoded.get()))>=0){
+                  if(decoded->format!=AV_PIX_FMT_YUV420P10LE||decoded->width!=128||decoded->height!=128||decoded->color_trc!=AVCOL_TRC_ARIB_STD_B67||decoded->color_primaries!=AVCOL_PRI_BT2020)return -1;
+                  frames++;av_frame_unref(decoded.get());}
+                  return q==AVERROR(EAGAIN)||q==AVERROR_EOF?0:-1;};
+              auto drain_encode=[&](){int q;while((q=avcodec_receive_packet(e.get(),p.get()))>=0){
+                  int send=avcodec_send_packet(d.get(),p.get());av_packet_unref(p.get());if(send<0||drain_decode()<0)return -1;}
+                  return q==AVERROR(EAGAIN)||q==AVERROR_EOF?0:-1;};
+              if(drain_encode()<0||avcodec_send_frame(e.get(),nullptr)<0||drain_encode()<0||avcodec_send_packet(d.get(),nullptr)<0||drain_decode()<0)return -5;
+              return frames==1?0:-6;
+          }
+          int check(FILE *out,FILE *err){
+              if(!avcodec_find_encoder_by_name("libx265")){std::fprintf(err,"FAIL libx265\n");return 10;}
+          #ifndef VZ_HOST_TEST
+              if(!avcodec_find_encoder_by_name("hevc_videotoolbox")){std::fprintf(err,"FAIL VideoToolbox registration\n");return 11;}
+              const x265_api *api=x265_api_get(10);if(!api||api->bit_depth!=10){std::fprintf(err,"FAIL x265 10-bit API\n");return 12;}
+              x265_param *p=api->param_alloc();if(!p)return 13;api->param_default(p);int tier_rc=api->param_parse(p,"high-tier","1");api->param_free(p);if(tier_rc)return 14;
+              std::fprintf(out,"PASS x265 10-bit API / High Tier option / VideoToolbox registration\n");
+          #endif
+              if(!av_bsf_get_by_name("filter_units")||!av_find_input_format("mov")||!av_guess_format("mov",nullptr,nullptr))return 15;
+              for(const auto &item:graphs){int rc=graph_test(item.graph);if(rc){std::fprintf(err,"FAIL graph %s (%d)\n",item.name,rc);return 20;}std::fprintf(out,"PASS graph %s\n",item.name);}
+              int rc=encode_test();if(rc){std::fprintf(err,"FAIL synthetic encode/decode (%d)\n",rc);return 21;}
+              std::fprintf(out,"PASS synthetic 128x128 HLG 10-bit HEVC encode/decode\n");
+              std::fprintf(out,"NOT TESTED: actual High Tier output, VideoToolbox encoding, 4K, Dolby Vision, performance\n");return 0;
+          }
+          }
+          extern "C" __attribute__((visibility("default"))) int vaguezen_check_main(int argc,char **argv){
+          #ifdef VZ_HOST_TEST
+              FILE *out=stdout,*err=stderr;
+          #else
+              FILE *out=thread_stdout?thread_stdout:stdout,*err=thread_stderr?thread_stderr:stderr;
+          #endif
+              if(argc!=1){std::fprintf(err,"Usage: vaguezen-check\n");return 2;}
+              int rc=check(out,err);std::fflush(out);std::fflush(err);return rc;
+          }
+          #ifdef VZ_HOST_TEST
+          int main(int argc,char **argv){return vaguezen_check_main(argc,argv);}
+          #endif
+          CPPBRIDGE
+          python3 - "$a/audit/V2_FILTERS.json" "$work/graphs.h" <<'PYGRAPHS'
+          import json, pathlib, sys
+          j=json.loads(pathlib.Path(sys.argv[1]).read_text()); assert j['source_sha256']=='638f598afa14d3742fd62b353c6a1698e1ac14da0d40a298d4ad81eec9c9022d'
+          assert set(j['graphs'])=={'soft','balanced','strong','control'}
+          pathlib.Path(sys.argv[2]).write_text('struct GraphItem {const char *name; const char *graph;};\nstatic constexpr GraphItem graphs[] = {\n'+''.join('    {'+json.dumps(n)+','+json.dumps(g)+'},\n' for n,g in j['graphs'].items())+'};\n')
+          PYGRAPHS
+          cmdfw="$work/VagueZenCheck.framework"; mkdir "$cmdfw"
+          xcrun --sdk iphoneos clang++ -std=c++17 -target "arm64-apple-ios$min" -isysroot "$sdk" -O2 -fvisibility=hidden -dynamiclib \
+            -I "$a/include" "$work/bridge.cpp" "$a/lib/libVagueZenMedia.a" \
+            -F "$(dirname "$fw")" -framework ios_system -framework VideoToolbox -framework CoreFoundation -framework CoreMedia -framework CoreVideo -lc++ -lz \
+            -Wl,-install_name,@rpath/VagueZenCheck.framework/VagueZenCheck -Wl,-exported_symbol,_vaguezen_check_main \
+            -o "$cmdfw/VagueZenCheck"
+          python3 - "$cmdfw" "$min" "$out/registration" <<'PYPLIST'
+          import pathlib,plistlib,sys
+          f=pathlib.Path(sys.argv[1]); m=sys.argv[2]; p=pathlib.Path(sys.argv[3]);
+          (f/'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'org.vaguezen.check','CFBundleExecutable':'VagueZenCheck','CFBundleName':'VagueZenCheck','CFBundlePackageType':'FMWK','CFBundleVersion':'1','CFBundleShortVersionString':'3.0','MinimumOSVersion':m,'CFBundleSupportedPlatforms':['iPhoneOS']}))
+          (p/'VagueZenCommands.plist').write_bytes(plistlib.dumps({'vaguezen-check':['VagueZenCheck.framework/VagueZenCheck','vaguezen_check_main','','no']}))
+          PYPLIST
+          xcrun lipo "$cmdfw/VagueZenCheck" -verify_arch arm64
+          xcrun otool -L "$cmdfw/VagueZenCheck" > "$out/audit/dependencies.txt"
+          xcrun otool -l "$cmdfw/VagueZenCheck" > "$out/audit/load-commands.txt"
+          xcrun nm -gU "$cmdfw/VagueZenCheck" > "$out/audit/exports.txt"
+          # Validate platform, deploy target, SDK, dylib install name, exported command, dependency path.
+          python3 - "$cmdfw/VagueZenCheck" "$out" "$sdkver" <<'PYAUDIT'
+          import pathlib,struct,sys,re,json,hashlib
+          f=pathlib.Path(sys.argv[1]);o=pathlib.Path(sys.argv[2]);b=f.read_bytes()
+          magic,cpu,sub,typ,ncmd,sz,flags,res=struct.unpack_from('<8I',b)
+          assert (magic,cpu,typ)==(0xfeedfacf,0x0100000c,6) and (sub&0xffffff)==0
+          pos=32; versions=[]
+          for _ in range(ncmd):
+              cmd,size=struct.unpack_from('<2I',b,pos); assert size>=8 and pos+size<=32+sz
+              if cmd==0x32:
+                  _,_,platform,minimum,sdk,ntools=struct.unpack_from('<6I',b,pos); versions.append((platform,minimum,sdk))
+              pos+=size
+          v=list(map(int,sys.argv[3].split('.')));v+=[0]*(3-len(v)); expected=(v[0]<<16)|(v[1]<<8)|v[2]
+          assert pos==32+sz and versions==[(2,15<<16,expected)],versions
+          exports=(o/'audit/exports.txt').read_text();assert re.search(r'\b_vaguezen_check_main$',exports,re.M)
+          deps=(o/'audit/dependencies.txt').read_text();assert '@rpath/VagueZenCheck.framework/VagueZenCheck' in deps and '@rpath/ios_system.framework/ios_system' in deps
+          for line in deps.splitlines()[1:]:
+              path=line.strip().split(' (')[0];assert path.startswith(('@rpath/','/usr/lib/','/System/Library/Frameworks/')),path
+          r={'status':'PASS_COMMAND_FRAMEWORK_LINK','arch':'arm64','platform':'ios','minimum':'15.0','sdk':sys.argv[3],'ios_system':'v3.0.5','sha256_binary':hashlib.sha256(b).hexdigest(),'iphone_runtime':'NOT_TESTED','ashell_embedding':'NOT_TESTED','full_ffmpeg_cli':'NOT_PORTED','high_tier_output':'NOT_TESTED','dolby_vision':'NOT_TESTED'}
+          (o/'audit/BUILD_RESULT.json').write_text(json.dumps(r,indent=2)+'\n');print('PASS command framework link and binary audit')
+          PYAUDIT
+          xcodebuild -create-xcframework -framework "$cmdfw" -output "$out/VagueZenCheck.xcframework"
+          python3 - "$out" "$cmdfw" <<'PYXC'
+          import pathlib,plistlib,sys
+          p=pathlib.Path(sys.argv[1]);f=pathlib.Path(sys.argv[2]);x=p/'VagueZenCheck.xcframework';s=plistlib.loads((x/'Info.plist').read_bytes())['AvailableLibraries'];assert len(s)==1 and s[0]['SupportedPlatform']=='ios' and s[0]['SupportedArchitectures']==['arm64'] and 'SupportedPlatformVariant' not in s[0];assert (x/s[0]['LibraryIdentifier']/s[0]['LibraryPath']/'VagueZenCheck').read_bytes()==(f/'VagueZenCheck').read_bytes()
+          PYXC
+          cp "$work/bridge.cpp" "$work/graphs.h" "$a/audit/V2_FILTERS.json" "$out/source/"
+          cp "$a/source/"* "$out/source/"
+          cp "$GITHUB_WORKSPACE/.github/workflows/vaguezen-command-bridge-ios.yml" "$out/source/"
+          printf '%s\n' 'Requires matching ios_system v3.0.5; embed in a custom signed host app; register via addCommandList. Not an installable app or a replacement for ffmpeg.' > "$out/registration/README.txt"
+          (cd "$out" && find . -type f ! -name SHA256SUMS.txt ! -name build.log -print0 | xargs -0 shasum -a 256 > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+          echo 'PASS static/dynamic linking only. Runtime self-test awaits a signed host.'
+      - name: Upload linked command framework
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-StageB-ios-system-bridge-arm64
+          path: dist-bridge/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload diagnostics on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-StageB-failure-diagnostics
+          path: dist-bridge/audit/
+          if-no-files-found: warn
+          retention-days: 7
