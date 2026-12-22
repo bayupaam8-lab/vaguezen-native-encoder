@@ -1,0 +1,319 @@
+name: VagueZen Stage C - unsigned native diagnostic host
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: vaguezen-host-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and audit unsigned host
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 022
+          export LC_ALL=C
+          work="$RUNNER_TEMP/vaguezen-host"
+          out="$GITHUB_WORKSPACE/dist-host"
+          mkdir -p "$work" "$out/audit" "$out/source"
+          exec > >(tee "$out/audit/build.log") 2>&1
+          { date -u; uname -a; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version; } > "$out/audit/toolchain.txt"
+          # Reuse immutable Stage B artifact and exact matching ios_system binary.
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 600 --proto '=https' --proto-redir '=https' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17493398837/zip" -o "$work/stage-b.zip"
+          printf '%s  %s\n' 90e58f03af474adec1cfe69cbed5dc088888be4336a44221a91909730cc796d1 "$work/stage-b.zip" | shasum -a 256 -c -
+          mkdir "$work/stage-b"; unzip -q "$work/stage-b.zip" -d "$work/stage-b"
+          b="$work/stage-b"
+          (cd "$b" && shasum -a 256 -c SHA256SUMS.txt) > "$out/audit/stage-b-checksums.txt"
+          python3 - "$b" <<'PYBASE'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1]); r=json.loads((p/'audit/BUILD_RESULT.json').read_text());assert r['status']=='PASS_COMMAND_FRAMEWORK_LINK' and r['ios_system']=='v3.0.5' and r['sha256_binary']=='2e901798e14ada8c2ec959a497a730101b7e0be76f0cc12024c89b3754ee8249'
+          PYBASE
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 300 --proto '=https' --proto-redir '=https' 'https://github.com/holzschu/ios_system/releases/download/v3.0.5/ios_system.xcframework.zip' -o "$work/ios_system.zip"
+          printf '%s  %s\n' d429e68102926f58bedd8e8b7105dcd169478cd6da1cef494a5f468482d1c8f5 "$work/ios_system.zip" | shasum -a 256 -c -
+          mkdir "$work/ios-system"; unzip -q "$work/ios_system.zip" -d "$work/ios-system"
+          project="$work/VagueZenHost"; mkdir -p "$project/Frameworks"
+          # Device-only XCFramework slice, selected from its plist.
+          python3 - "$b" "$work/ios-system" "$project" <<'PYSLICE'
+          import pathlib,plistlib,shutil,sys
+          b,i,p=map(pathlib.Path,sys.argv[1:]);
+          for root,name in [(b,'VagueZenCheck'),(i,'ios_system')]:
+              xs=list(root.rglob(name+'.xcframework/Info.plist'));assert len(xs)==1,xs
+              x=xs[0];s=[v for v in plistlib.loads(x.read_bytes())['AvailableLibraries'] if v['SupportedPlatform']=='ios' and 'SupportedPlatformVariant' not in v and 'arm64' in v['SupportedArchitectures']];assert len(s)==1
+              f=x.parent/s[0]['LibraryIdentifier']/s[0]['LibraryPath'];assert f.name==name+'.framework' and (f/name).is_file()
+              shutil.copytree(f,p/'Frameworks'/f.name,symlinks=True)
+          shutil.copyfile(b/'registration/VagueZenCommands.plist',p/'VagueZenCommands.plist')
+          PYSLICE
+          printf '%s  %s\n' 2e901798e14ada8c2ec959a497a730101b7e0be76f0cc12024c89b3754ee8249 "$project/Frameworks/VagueZenCheck.framework/VagueZenCheck" | shasum -a 256 -c -
+          test -f "$project/Frameworks/ios_system.framework/Headers/ios_system.h"
+          xcrun nm -gU "$project/Frameworks/ios_system.framework/ios_system" > "$out/audit/ios-system-symbols.txt"
+          for sym in addCommandList commandsAsArray initializeEnvironment ios_switchSession ios_closeSession ios_setContext ios_setStreams ios_system ios_fork ios_waitpid ios_releaseThreadId ios_getCommandStatus ios_executable joinMainThread; do
+            grep -Eq "[[:space:]]_${sym}$" "$out/audit/ios-system-symbols.txt"
+          done
+          cat > "$project/main.m" <<'OBJCHOST'
+          // SPDX-License-Identifier: GPL-2.0-or-later
+          // Diagnostic host only. Runs three fixed commands, never reads user video.
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #import <ios_system/ios_system.h>
+          #include <stdio.h>
+
+          static char sessionID[] = "VagueZenHostDiagnostic";
+          static NSString * const commandName = @"vaguezen-check";
+          static NSArray<NSString *> *expectedMarkers(void) {
+              return @[@"PASS x265 10-bit API / High Tier option / VideoToolbox registration",
+                       @"PASS graph soft", @"PASS graph balanced", @"PASS graph strong", @"PASS graph control",
+                       @"PASS synthetic 128x128 HLG 10-bit HEVC encode/decode"];
+          }
+          static NSDictionary *runOne(NSString *arguments, NSString *path, BOOL negative) {
+              // A fixed diagnostic invocation. ios_system owns the redirection stream.
+              NSString *cmd = [NSString stringWithFormat:@"%@%@ > '%@' 2>&1", commandName, arguments, path];
+              pid_t pid = ios_fork();
+              int rc = ios_system(cmd.UTF8String);
+              ios_waitpid(pid);
+              int status = ios_getCommandStatus();
+              ios_releaseThreadId(pid);
+              NSString *output = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+              BOOL pass = negative ? ((rc != 0 || status != 0) && [output containsString:@"Usage: vaguezen-check"]) : (rc == 0 && status == 0);
+              if (!negative) for (NSString *marker in expectedMarkers()) pass = pass && [output containsString:marker];
+              return @{@"command": [commandName stringByAppendingString:arguments], @"return_code": @(rc), @"command_status": @(status), @"expected_failure": @(negative), @"pass": @(pass), @"output": output};
+          }
+          static NSDictionary *diagnostics(void) {
+              NSFileManager *fm = NSFileManager.defaultManager;
+              NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
+              NSString *dir = [docs stringByAppendingPathComponent:[@"VagueZenHost-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+              NSError *err = nil;
+              if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) return @{@"status": @"FAIL", @"error": err.localizedDescription ?: @"create directory"};
+              NSMutableDictionary *report = [@{@"status":@"FAIL", @"stage":@"C", @"os":UIDevice.currentDevice.systemVersion, @"device":UIDevice.currentDevice.model, @"diagnostic_only":@YES, @"actual_high_tier":@"NOT_TESTED", @"dolby_vision":@"NOT_TESTED", @"full_ashell":@"NOT_TESTED", @"directory":dir} mutableCopy];
+              NSString *regPath = [NSBundle.mainBundle pathForResource:@"VagueZenCommands" ofType:@"plist"];
+              NSDictionary *reg = regPath ? [NSDictionary dictionaryWithContentsOfFile:regPath] : nil;
+              NSArray *spec = reg[commandName];
+              NSString *binary = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"VagueZenCheck.framework/VagueZenCheck"];
+              if (spec.count != 4 || ![spec[0] isEqual:@"VagueZenCheck.framework/VagueZenCheck"] || ![spec[1] isEqual:@"vaguezen_check_main"] || ![fm fileExistsAtPath:binary]) {
+                  report[@"error"] = @"Bundled command registration or framework missing";
+              } else {
+                  // Absolute path to a trusted framework already embedded in the signed app.
+                  // Original Stage B registration plist remains unchanged.
+                  NSString *absoluteReg = [dir stringByAppendingPathComponent:@"RuntimeCommands.plist"];
+                  NSDictionary *runtime = @{commandName:@[binary,spec[1],spec[2],spec[3]]};
+                  if (![runtime writeToFile:absoluteReg atomically:YES]) report[@"error"] = @"Cannot write runtime registration";
+                  else {
+                      // No custom FILE* ownership and no UI thread blocking.
+                      ios_switchSession(sessionID);
+                      ios_setContext(sessionID);
+                      ios_setStreams(stdin, stdout, stderr);
+                      joinMainThread = true;
+                      initializeEnvironment();
+                      NSError *registrationError = addCommandList(absoluteReg);
+                      BOOL registered = !registrationError && [commandsAsArray() containsObject:commandName] && ios_executable(commandName.UTF8String);
+                      report[@"registered"] = @(registered);
+                      if (!registered) report[@"error"] = registrationError.localizedDescription ?: @"Command not registered";
+                      else {
+                          NSArray *runs = @[runOne(@"", [dir stringByAppendingPathComponent:@"run1.txt"], NO),
+                                            runOne(@" invalid", [dir stringByAppendingPathComponent:@"invalid.txt"], YES),
+                                            runOne(@"", [dir stringByAppendingPathComponent:@"run2.txt"], NO)];
+                          report[@"runs"] = runs;
+                          BOOL pass = YES;
+                          for (NSDictionary *run in runs) pass = pass && [run[@"pass"] boolValue];
+                          report[@"status"] = pass ? @"PASS_HOST_DIAGNOSTIC" : @"FAIL_HOST_DIAGNOSTIC";
+                      }
+                      ios_closeSession(sessionID);
+                  }
+              }
+              NSString *resultPath = [dir stringByAppendingPathComponent:@"RESULT.json"];
+              NSData *data = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&err];
+              if (!data || ![data writeToFile:resultPath options:NSDataWritingAtomic error:&err]) report[@"report_write_error"] = err.localizedDescription ?: @"Unknown";
+              return report;
+          }
+          @interface HostController : UIViewController
+          @property(nonatomic,strong) UITextView *logView;
+          @property(nonatomic,strong) UIButton *runButton;
+          @end
+          @implementation HostController
+          - (void)viewDidLoad {
+              [super viewDidLoad]; self.view.backgroundColor = UIColor.systemBackgroundColor;
+              UILabel *title = [UILabel new]; title.text = @"VagueZen Native Host"; title.font = [UIFont boldSystemFontOfSize:26]; title.numberOfLines = 0;
+              UILabel *sub = [UILabel new]; sub.text = @"Stage C · ios_system diagnostics\nSynthetic data only. No video export."; sub.numberOfLines = 0; sub.textColor = UIColor.secondaryLabelColor;
+              self.runButton = [UIButton buttonWithType:UIButtonTypeSystem]; [self.runButton setTitle:@"Run diagnostic" forState:UIControlStateNormal]; [self.runButton addTarget:self action:@selector(runDiagnostic) forControlEvents:UIControlEventTouchUpInside];
+              self.logView = [UITextView new]; self.logView.editable = NO; self.logView.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular]; self.logView.backgroundColor = UIColor.secondarySystemBackgroundColor; self.logView.text = @"Ready. Results will be saved in Documents.";
+              UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title,sub,self.runButton,self.logView]]; stack.axis = UILayoutConstraintAxisVertical; stack.spacing = 16; stack.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:stack];
+              UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+              [NSLayoutConstraint activateConstraints:@[[stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],[stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],[stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],[stack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-20],[self.runButton.heightAnchor constraintEqualToConstant:48]]];
+          }
+          - (void)runDiagnostic {
+              self.runButton.enabled = NO; self.logView.text = @"Running native diagnostic...";
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                  NSDictionary *result = diagnostics();
+                  NSData *json = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:nil];
+                  NSString *text = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] ?: @"FAIL: report serialization";
+                  dispatch_async(dispatch_get_main_queue(), ^{ self.logView.text = text; self.runButton.enabled = YES; });
+              });
+          }
+          @end
+          @interface AppDelegate : UIResponder <UIApplicationDelegate>
+          @property(nonatomic,strong) UIWindow *window;
+          @end
+          @implementation AppDelegate
+          - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
+              self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds]; self.window.rootViewController = [HostController new]; [self.window makeKeyAndVisible]; return YES;
+          }
+          @end
+          int main(int argc,char *argv[]) { @autoreleasepool { return UIApplicationMain(argc,argv,nil,NSStringFromClass(AppDelegate.class)); } }
+          OBJCHOST
+          cat > "$work/generate_project.py" <<'PYPROJECT'
+          #!/usr/bin/env python3
+          """Build a deterministic single-target Xcode project using existing embedded frameworks."""
+          import pathlib,plistlib,sys,json
+          root=pathlib.Path(sys.argv[1]);root.mkdir(parents=True,exist_ok=True)
+          project=root/'VagueZenHost.xcodeproj';project.mkdir(exist_ok=True)
+          # ASCII OpenStep project file. No third-party generator or plugin needed.
+          objects={}
+          def obj(i,isa,**kw):
+              k=f'{i:024X}';assert k not in objects;objects[k]={'isa':isa,**kw};return k
+          def ref(i):return f'{i:024X}'
+          def f(i,path,typ,**kw):return obj(i,'PBXFileReference',path=path,lastKnownFileType=typ,sourceTree='<group>',**kw)
+          f(1,'main.m','sourcecode.c.objc');f(2,'Info.plist','text.plist.xml');f(3,'commandDictionary.plist','text.plist.xml');f(4,'extraCommandsDictionary.plist','text.plist.xml');f(5,'VagueZenCommands.plist','text.plist.xml');f(6,'Frameworks/ios_system.framework','wrapper.framework');f(7,'Frameworks/VagueZenCheck.framework','wrapper.framework')
+          obj(8,'PBXFileReference',explicitFileType='wrapper.application',includeInIndex=0,path='VagueZenHost.app',sourceTree='BUILT_PRODUCTS_DIR')
+          for i,j in [(11,1),(12,3),(13,4),(14,5),(15,6)]:obj(i,'PBXBuildFile',fileRef=ref(j))
+          for i,j in [(16,6),(17,7)]:obj(i,'PBXBuildFile',fileRef=ref(j),settings={'ATTRIBUTES':['CodeSignOnCopy','RemoveHeadersOnCopy']})
+          obj(20,'PBXGroup',children=[ref(x) for x in [1,2,3,4,5,6,7,21]],sourceTree='<group>');obj(21,'PBXGroup',name='Products',children=[ref(8)],sourceTree='<group>')
+          obj(30,'PBXSourcesBuildPhase',buildActionMask=2147483647,files=[ref(11)],runOnlyForDeploymentPostprocessing=0)
+          obj(31,'PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[ref(15)],runOnlyForDeploymentPostprocessing=0)
+          obj(32,'PBXResourcesBuildPhase',buildActionMask=2147483647,files=[ref(x) for x in [12,13,14]],runOnlyForDeploymentPostprocessing=0)
+          obj(33,'PBXCopyFilesBuildPhase',buildActionMask=2147483647,dstPath='',dstSubfolderSpec=10,files=[ref(16),ref(17)],name='Embed Frameworks',runOnlyForDeploymentPostprocessing=0)
+          base={'SDKROOT':'iphoneos','IPHONEOS_DEPLOYMENT_TARGET':'15.0','ARCHS':'arm64','SUPPORTED_PLATFORMS':'iphoneos','CLANG_ENABLE_OBJC_ARC':'YES','CLANG_ENABLE_MODULES':'YES','CODE_SIGN_STYLE':'Automatic','ENABLE_BITCODE':'NO','COPY_PHASE_STRIP':'NO','STRIP_INSTALLED_PRODUCT':'NO','GCC_C_LANGUAGE_STANDARD':'gnu11'}
+          target={'PRODUCT_NAME':'VagueZenHost','PRODUCT_BUNDLE_IDENTIFIER':'org.vaguezen.nativehost','INFOPLIST_FILE':'Info.plist','GENERATE_INFOPLIST_FILE':'NO','TARGETED_DEVICE_FAMILY':'1,2','FRAMEWORK_SEARCH_PATHS':['$(inherited)','$(PROJECT_DIR)/Frameworks'],'LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks'],'OTHER_LDFLAGS':['$(inherited)','-framework','UIKit','-framework','Foundation'],'SKIP_INSTALL':'NO','CURRENT_PROJECT_VERSION':'1','MARKETING_VERSION':'3.0','CODE_SIGN_STYLE':'Automatic','DEVELOPMENT_TEAM':''}
+          for i,name,settings in [(40,'Debug',dict(base,GCC_OPTIMIZATION_LEVEL='0')),(41,'Release',dict(base,GCC_OPTIMIZATION_LEVEL='s')),(42,'Debug',target),(43,'Release',target)]:obj(i,'XCBuildConfiguration',buildSettings=settings,name=name)
+          obj(44,'XCConfigurationList',buildConfigurations=[ref(40),ref(41)],defaultConfigurationIsVisible=0,defaultConfigurationName='Release');obj(45,'XCConfigurationList',buildConfigurations=[ref(42),ref(43)],defaultConfigurationIsVisible=0,defaultConfigurationName='Release')
+          obj(50,'PBXNativeTarget',buildConfigurationList=ref(45),buildPhases=[ref(x) for x in [30,31,32,33]],buildRules=[],dependencies=[],name='VagueZenHost',productName='VagueZenHost',productReference=ref(8),productType='com.apple.product-type.application')
+          obj(51,'PBXProject',attributes={'LastUpgradeCheck':'1640','TargetAttributes':{ref(50):{'CreatedOnToolsVersion':'16.4','ProvisioningStyle':'Automatic'}}},buildConfigurationList=ref(44),compatibilityVersion='Xcode 14.0',developmentRegion='en',hasScannedForEncodings=0,knownRegions=['en','Base'],mainGroup=ref(20),productRefGroup=ref(21),projectDirPath='',projectRoot='',targets=[ref(50)])
+          def fmt(v):
+              if isinstance(v,dict):return '{'+''.join(json.dumps(k)+' = '+fmt(x)+'; ' for k,x in v.items())+'}'
+              if isinstance(v,list):return '('+''.join(fmt(x)+', ' for x in v)+')'
+              if isinstance(v,int):return str(v)
+              return json.dumps(v)
+          (project/'project.pbxproj').write_text('// !$*UTF8*$!\n'+fmt({'archiveVersion':1,'classes':{},'objectVersion':56,'objects':objects,'rootObject':ref(51)})+'\n')
+          info={'CFBundleDevelopmentRegion':'$(DEVELOPMENT_LANGUAGE)','CFBundleDisplayName':'VagueZen Host','CFBundleExecutable':'$(EXECUTABLE_NAME)','CFBundleIdentifier':'$(PRODUCT_BUNDLE_IDENTIFIER)','CFBundleInfoDictionaryVersion':'6.0','CFBundleName':'$(PRODUCT_NAME)','CFBundlePackageType':'APPL','CFBundleShortVersionString':'$(MARKETING_VERSION)','CFBundleVersion':'$(CURRENT_PROJECT_VERSION)','LSRequiresIPhoneOS':True,'UILaunchScreen':{},'UIFileSharingEnabled':True,'LSSupportsOpeningDocumentsInPlace':True,'UISupportedInterfaceOrientations':['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],'UISupportedInterfaceOrientations~ipad':['UIInterfaceOrientationPortrait','UIInterfaceOrientationPortraitUpsideDown','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight']}
+          for name,data in [('Info.plist',info),('commandDictionary.plist',{}),('extraCommandsDictionary.plist',{})]: (root/name).write_bytes(plistlib.dumps(data))
+          # Validate the graph rather than only checking file creation.
+          assert len(objects)==29, len(objects)
+          assert objects[ref(31)]['files']==[ref(15)] and objects[ref(33)]['files']==[ref(16),ref(17)]
+          assert objects[ref(50)]['productType']=='com.apple.product-type.application'
+          assert objects[ref(32)]['files']==[ref(12),ref(13),ref(14)]
+          PYPROJECT
+          python3 "$work/generate_project.py" "$project"
+          plutil -lint "$project/VagueZenHost.xcodeproj/project.pbxproj" "$project/Info.plist" "$project/VagueZenCommands.plist" "$project/commandDictionary.plist" "$project/extraCommandsDictionary.plist"
+          # Xcode makes an unsigned device application. No certificate, account, or secret.
+          xcodebuild -project "$project/VagueZenHost.xcodeproj" -target VagueZenHost -configuration Release -sdk iphoneos ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CONFIGURATION_BUILD_DIR="$work/products" SYMROOT="$work/sym" OBJROOT="$work/obj" build
+          app="$work/products/VagueZenHost.app"; test -f "$app/VagueZenHost"
+          for f in VagueZenHost Frameworks/ios_system.framework/ios_system Frameworks/VagueZenCheck.framework/VagueZenCheck; do
+            xcrun lipo "$app/$f" -verify_arch arm64
+            name=$(basename "$f"); xcrun otool -L "$app/$f" > "$out/audit/$name-dependencies.txt"
+            xcrun otool -l "$app/$f" > "$out/audit/$name-load-commands.txt"
+          done
+          cat > "$work/audit.py" <<'PYAUDIT'
+          import pathlib,plistlib,struct,sys,json,hashlib,re
+          app,project,out=map(pathlib.Path,sys.argv[1:]);report={}
+          def macho(p,kind):
+              b=p.read_bytes(); magic,cpu,sub,typ,n,sz,_,_=struct.unpack_from('<8I',b); assert (magic,cpu,typ)==(0xfeedfacf,0x0100000c,kind) and sub&0xffffff==0,p
+              pos=32; versions=[]
+              for _ in range(n):
+                  cmd,size=struct.unpack_from('<2I',b,pos);assert size>=8 and pos+size<=32+sz
+                  if cmd==0x32: versions.append(struct.unpack_from('<6I',b,pos)[2:5])
+                  elif cmd==0x25: versions.append((2,*struct.unpack_from('<4I',b,pos)[2:4]))
+                  pos+=size
+              assert pos==32+sz and len(versions)==1 and versions[0][0]==2 and versions[0][1]<=15<<16,(p,versions)
+              return {'architecture':'arm64','platform':'ios','minimum_raw':versions[0][1],'sdk_raw':versions[0][2],'sha256':hashlib.sha256(b).hexdigest()}
+          for rel,kind in [('VagueZenHost',2),('Frameworks/ios_system.framework/ios_system',6),('Frameworks/VagueZenCheck.framework/VagueZenCheck',6)]:
+              p=app/rel; report[rel]=macho(p,kind)
+              deps=(out/'audit'/f'{p.name}-dependencies.txt').read_text().splitlines()[1:]
+              for line in deps:
+                  dep=line.strip().split(' (')[0]
+                  assert dep.startswith(('/System/Library/Frameworks/','/usr/lib/')) or dep in ('@rpath/ios_system.framework/ios_system','@rpath/VagueZenCheck.framework/VagueZenCheck'),(rel,dep)
+          assert '@rpath/ios_system.framework/ios_system' in (out/'audit/VagueZenHost-dependencies.txt').read_text()
+          assert '@executable_path/Frameworks' in (out/'audit/VagueZenHost-load-commands.txt').read_text()
+          for name in ['ios_system','VagueZenCheck']:
+              assert (app/'Frameworks'/f'{name}.framework'/name).read_bytes()==(project/'Frameworks'/f'{name}.framework'/name).read_bytes(),name
+          for file in ['VagueZenCommands.plist','commandDictionary.plist','extraCommandsDictionary.plist']:
+              assert plistlib.loads((app/file).read_bytes())==plistlib.loads((project/file).read_bytes()),file
+          info=plistlib.loads((app/'Info.plist').read_bytes());assert info['CFBundleIdentifier']=='org.vaguezen.nativehost' and info['CFBundleExecutable']=='VagueZenHost' and info['CFBundlePackageType']=='APPL'
+          assert not (app/'embedded.mobileprovision').exists()
+          report.update(status='PASS_UNSIGNED_HOST_BUILD',command_registration='BUNDLED_NOT_EXECUTED',iphone_runtime='NOT_TESTED',code_signing='NOT_PERFORMED',full_ashell='NOT_BUILT',actual_high_tier='NOT_TESTED',dolby_vision='NOT_TESTED')
+          (out/'audit/BUILD_RESULT.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('PASS host binary, embedded frameworks, registration resources and dependencies')
+          PYAUDIT
+          python3 "$work/audit.py" "$app" "$project" "$out"
+          # Project contains both frameworks, signing-ready Xcode settings and source.
+          # Keep source archives and build recipes for GPL compliance with the bundle.
+          cp "$b/source/"* "$out/source/"
+          cat > "$out/source/ios_system-LICENSE.txt" <<'IOSLICENSE'
+          BSD 3-Clause License
+
+          Copyright (c) 2018, Nicolas Holzschuch
+          All rights reserved.
+
+          Redistribution and use in source and binary forms, with or without
+          modification, are permitted provided that the following conditions are met:
+
+          * Redistributions of source code must retain the above copyright notice, this
+            list of conditions and the following disclaimer.
+
+          * Redistributions in binary form must reproduce the above copyright notice,
+            this list of conditions and the following disclaimer in the documentation
+            and/or other materials provided with the distribution.
+
+          * Neither the name of the copyright holder nor the names of its
+            contributors may be used to endorse or promote products derived from
+            this software without specific prior written permission.
+
+          THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+          AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+          IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+          DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+          FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+          DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+          SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+          CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+          OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+          OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+          IOSLICENSE
+          cp "$out/source/ios_system-LICENSE.txt" "$project/ios_system-LICENSE.txt"
+          cp "$work/generate_project.py" "$work/audit.py" "$project/main.m" "$out/source/"
+          cp "$GITHUB_WORKSPACE/.github/workflows/vaguezen-native-host-ios.yml" "$out/source/"
+          cat > "$project/SIGNING_README.txt" <<'SIGNING'
+          DIAGNOSTIC HOST ONLY. Not full a-Shell. Not a production encoder.
+          Free official signing: on a compatible Mac, open VagueZenHost.xcodeproj in Xcode, sign in with your Apple Account, select Personal Team and a unique bundle identifier, connect iPhone and choose device. Build & Run; Xcode signs app and both embedded frameworks. Enable Developer Mode if prompted. Free provisioning expires after seven days. No Apple ID or password belongs in GitHub Actions or this repository. Unsigned IPA cannot be installed as-is. A Windows-only signing route is not verified in this project.
+          In app, tap Run diagnostic once, then export the RESULT.json in Files > On My iPhone > VagueZen Host > VagueZenHost-UUID. PASS_HOST_DIAGNOSTIC requires two positive executions and one expected invalid-argument failure. No actual High Tier stream, Dolby Vision or 4K performance has been tested.
+          SIGNING
+          mkdir -p "$work/Payload"; ditto "$app" "$work/Payload/VagueZenHost.app"
+          (cd "$work" && ditto -c -k --keepParent Payload "$out/VagueZenHost-unsigned.ipa")
+          (cd "$work" && ditto -c -k --keepParent VagueZenHost "$out/VagueZenHost-XcodeProject.zip")
+          unzip -tq "$out/VagueZenHost-unsigned.ipa"; unzip -tq "$out/VagueZenHost-XcodeProject.zip"
+          (cd "$out" && find . -type f ! -name SHA256SUMS.txt ! -name build.log -print0 | xargs -0 shasum -a 256 > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+          echo 'PASS unsigned device host build only; runtime and signing NOT_TESTED.'
+      - name: Upload unsigned host and source project
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-StageC-Unsigned-iOS-Host
+          path: dist-host/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-StageC-failure-diagnostics
+          path: dist-host/audit/
+          if-no-files-found: warn
+          retention-days: 7
