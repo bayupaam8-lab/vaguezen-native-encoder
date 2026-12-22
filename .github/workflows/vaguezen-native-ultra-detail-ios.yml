@@ -1,0 +1,458 @@
+name: VagueZen Stage F2B - native ultra detail preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vaguezen-f2b-build
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - name: Build isolated unsigned iOS preview app
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2b"
+          out="$GITHUB_WORKSPACE/dist-f2b"
+          app="$work/Payload/VagueZenReal.app"
+          mkdir -p "$app" "$out/source" "$out/audit"
+          exec > >(tee "$out/audit/build.log") 2>&1
+          xcodebuild -version > "$out/audit/toolchain.txt"
+          xcrun --sdk iphoneos --show-sdk-version >> "$out/audit/toolchain.txt"
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          cat > "$out/source/detail.h" <<'DETAIL_H'
+          #ifndef VZ_DETAIL_H
+          #define VZ_DETAIL_H
+          #include <stdint.h>
+          #include <stddef.h>
+          // Native P010/x420 (10 significant bits in bits 15:6). Strides in bytes.
+          int32_t vz_detail(const uint16_t *src, size_t ss, uint16_t *dst, size_t ds,
+                            int32_t w, int32_t h, int32_t mode, uint64_t *changed, int32_t *peak);
+          #endif
+          DETAIL_H
+          cat > "$out/source/detail.c" <<'DETAIL_C'
+          #include "detail.h"
+          #include <string.h>
+          #include <stdlib.h>
+          static inline int lo(int a,int b){return a<b?a:b;}
+          static inline int hi(int a,int b){return a>b?a:b;}
+          static inline int clamp(int a,int l,int r){return hi(l,lo(a,r));}
+          // Fixed-point gains, fine radius 1 / mid radius 2. No chroma or temporal changes.
+          static const int fine_gain[]={0,70,110,155,200};
+          static const int mid_gain[] ={0,25,45, 65, 85};
+          static const int max_delta[]={0, 5, 8, 12, 16};
+          int32_t vz_detail(const uint16_t *src,size_t ss,uint16_t *dst,size_t ds,int32_t w,int32_t h,int32_t mode,uint64_t *changed,int32_t *peak){
+              if(!src||!dst||src==dst||!changed||!peak||w<1||h<1||w>3840||h>3840||mode<0||mode>4||ss<(size_t)w*2||ds<(size_t)w*2||(ss&1)||(ds&1))return -1;
+              *changed=0;*peak=0;
+              for(int y=0;y<h;y++){
+                  const uint16_t *r=(const uint16_t*)((const char*)src+(size_t)y*ss);
+                  uint16_t *d=(uint16_t*)((char*)dst+(size_t)y*ds);
+                  if(!mode||y<2||y>=h-2||w<5){memcpy(d,r,(size_t)w*2);continue;}
+                  const uint16_t *u=(const uint16_t*)((const char*)r-ss),*v=(const uint16_t*)((const char*)r+ss);
+                  const uint16_t *u2=(const uint16_t*)((const char*)u-ss),*v2=(const uint16_t*)((const char*)v+ss);
+                  d[0]=r[0];d[1]=r[1];d[w-2]=r[w-2];d[w-1]=r[w-1];
+                  for(int x=2;x<w-2;x++){
+                      const int c=r[x]>>6;
+                      if(c<64||c>940){d[x]=r[x];continue;} // preserve foot/headroom verbatim
+                      const int a=r[x-1]>>6,b=r[x+1]>>6,t=u[x]>>6,z=v[x]>>6;
+                      const int mn=lo(c,lo(lo(a,b),lo(t,z))),mx=hi(c,hi(hi(a,b),hi(t,z)));
+                      const int f=c-(a+b+t+z+2)/4;
+                      const int m=c-((r[x-2]>>6)+(r[x+2]>>6)+(u2[x]>>6)+(v2[x]>>6)+2)/4;
+                      const int activity=mx-mn;
+                      // Soft noise gate and dark/bright protection (code-value domain, not scene-linear HDR).
+                      const int gate=clamp((activity-6)*16,0,256);
+                      const int tone=lo(clamp((c-64)*4,0,256),clamp((940-c)*4,0,256));
+                      int delta=(f*fine_gain[mode]+m*mid_gain[mode])/256;
+                      delta=(delta*gate)/256;delta=(delta*tone)/256;
+                      delta=clamp(delta,-max_delta[mode],max_delta[mode]);
+                      const int q=clamp(c+delta,hi(64,mn),lo(940,mx));
+                      if(q==c){d[x]=r[x];continue;}
+                      d[x]=(uint16_t)(q<<6);++*changed;*peak=hi(*peak,abs(q-c));
+                  }
+              }
+              return 0;
+          }
+          DETAIL_C
+          cat > "$out/source/main.swift" <<'SWIFT'
+          import UIKit
+          import UniformTypeIdentifiers
+          import AVFoundation
+          import VideoToolbox
+          import CoreMedia
+          import CoreVideo
+          import CryptoKit
+          import Darwin
+          
+          // F2B: native luma-only detail preview; no LUT/audio or validated Dolby Vision.
+          struct F2Error: LocalizedError {
+              let message: String
+              init(_ message: String) { self.message = message }
+              var errorDescription: String? { message }
+          }
+          let pixelType = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+          func checkGuard(_ start: Date) throws {
+              let state = ProcessInfo.processInfo.thermalState
+              if state == .serious || state == .critical { throw F2Error("STOPPED_THERMAL") }
+              if Date().timeIntervalSince(start) > 120 { throw F2Error("STOPPED_TIMEOUT") }
+          }
+          func fourCC(_ n: UInt32) -> String {
+              String(bytes: [UInt8(truncatingIfNeeded:n >> 24),UInt8(truncatingIfNeeded:n >> 16),UInt8(truncatingIfNeeded:n >> 8),UInt8(truncatingIfNeeded:n)],encoding:.ascii) ?? String(n)
+          }
+          func inspect(_ track: AVAssetTrack) throws -> [String: Any] {
+              guard track.formatDescriptions.count == 1, let first = track.formatDescriptions.first else {
+                  throw F2Error("HOLD: missing or multiple video format descriptions")
+              }
+              let fmt = first as! CMFormatDescription
+              let dims = CMVideoFormatDescriptionGetDimensions(fmt)
+              guard let rawExtensions = CMFormatDescriptionGetExtensions(fmt) else {
+                  throw F2Error("HOLD: missing video format extensions")
+              }
+              let ext = rawExtensions as NSDictionary
+              let atoms = ext[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? NSDictionary
+              let hvccData: Data? = atoms?["hvcC"] as? Data
+              let bytes: [UInt8] = hvccData.map { [UInt8]($0) } ?? []
+              let valid = bytes.count >= 23 && bytes[0] == 1
+              let t = track.preferredTransform
+              return ["codec":fourCC(CMFormatDescriptionGetMediaSubType(fmt)),
+                      "width":Int(dims.width), "height":Int(dims.height),
+                      "nominal_fps":track.nominalFrameRate.isFinite ? Double(track.nominalFrameRate) : -1,
+                      "estimated_bitrate":track.estimatedDataRate.isFinite ? Double(track.estimatedDataRate) : -1,
+                      "primaries":ext[kCMFormatDescriptionExtension_ColorPrimaries] as? String ?? "UNKNOWN",
+                      "transfer":ext[kCMFormatDescriptionExtension_TransferFunction] as? String ?? "UNKNOWN",
+                      "matrix":ext[kCMFormatDescriptionExtension_YCbCrMatrix] as? String ?? "UNKNOWN",
+                      "full_range":ext[kCMFormatDescriptionExtension_FullRangeVideo] as? Bool ?? false,
+                      "range_flag_present":ext[kCMFormatDescriptionExtension_FullRangeVideo] != nil,
+                      "hvcc_present":valid, "profile":valid ? Int(bytes[1]&31) : -1,
+                      "tier":valid ? Int((bytes[1]>>5)&1) : -1,
+                      "level":valid ? Int(bytes[12]) : -1,
+                      "luma_bit_depth":valid ? Int(bytes[17]&7)+8 : -1,
+                      "chroma_bit_depth":valid ? Int(bytes[18]&7)+8 : -1,
+                      "dv_config_atom_present":atoms?["dvcC"] != nil || atoms?["dvvC"] != nil || atoms?["dvwC"] != nil,
+                      "transform":[Double(t.a),Double(t.b),Double(t.c),Double(t.d),Double(t.tx),Double(t.ty)]]
+          }
+          func isHLG10(_ m: [String: Any]) -> Bool {
+              ["hvc1","hev1","dvh1","dvhe"].contains(m["codec"] as? String ?? "") &&
+              (m["profile"] as? Int) == 2 && (m["luma_bit_depth"] as? Int) == 10 && (m["chroma_bit_depth"] as? Int) == 10 &&
+              (m["primaries"] as? String) == (kCVImageBufferColorPrimaries_ITU_R_2020 as String) &&
+              (m["transfer"] as? String) == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) &&
+              (m["matrix"] as? String) == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) &&
+              (m["full_range"] as? Bool) == false
+          }
+          func readerFor(_ asset: AVAsset,_ track: AVAssetTrack,_ range: CMTimeRange? = nil) throws -> (AVAssetReader, AVAssetReaderTrackOutput) {
+              let r = try AVAssetReader(asset: asset)
+              let o = AVAssetReaderTrackOutput(track:track,outputSettings:[kCVPixelBufferPixelFormatTypeKey as String:pixelType])
+              o.alwaysCopiesSampleData = false
+              guard r.canAdd(o) else { throw F2Error("Reader rejected 10-bit output") }
+              r.add(o)
+              if let range = range { r.timeRange = range }
+              return (r,o)
+          }
+          func checkedPixel(_ s: CMSampleBuffer,_ w: Int,_ h: Int) throws -> CVPixelBuffer {
+              guard let p = CMSampleBufferGetImageBuffer(s),CVPixelBufferGetPixelFormatType(p) == pixelType,
+                    CVPixelBufferGetWidth(p) == w,CVPixelBufferGetHeight(p) == h else { throw F2Error("Unexpected decoded pixel format/dimensions") }
+              return p
+          }
+          // Separate destination surface; never mutate AVAssetReader buffers or forward source DV attachments.
+          func detailBuffer(_ src: CVPixelBuffer,_ adaptor: AVAssetWriterInputPixelBufferAdaptor,_ mode: Int,_ w: Int,_ h: Int,_ changed: inout UInt64,_ peak: inout Int32) throws -> CVPixelBuffer {
+              guard let pool = adaptor.pixelBufferPool else { throw F2Error("Missing writer pixel buffer pool") }
+              var target: CVPixelBuffer?
+              let allocation = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault,pool,&target)
+              guard allocation == kCVReturnSuccess,let dst = target else { throw F2Error("Pixel buffer allocation failed: \(allocation)") }
+              guard CVPixelBufferGetPixelFormatType(dst) == pixelType,CVPixelBufferGetWidth(dst) == w,CVPixelBufferGetHeight(dst) == h,
+                    CVPixelBufferGetPlaneCount(src) == 2,CVPixelBufferGetPlaneCount(dst) == 2 else { throw F2Error("Unexpected detail surface layout") }
+              guard CVPixelBufferLockBaseAddress(src,.readOnly) == kCVReturnSuccess else { throw F2Error("Source lock failed") }
+              defer { CVPixelBufferUnlockBaseAddress(src,.readOnly) }
+              guard CVPixelBufferLockBaseAddress(dst,[]) == kCVReturnSuccess else { throw F2Error("Destination lock failed") }
+              defer { CVPixelBufferUnlockBaseAddress(dst,[]) }
+              guard let sy = CVPixelBufferGetBaseAddressOfPlane(src,0),let dy = CVPixelBufferGetBaseAddressOfPlane(dst,0),
+                    let sc = CVPixelBufferGetBaseAddressOfPlane(src,1),let dc = CVPixelBufferGetBaseAddressOfPlane(dst,1),
+                    CVPixelBufferGetWidthOfPlane(src,0) == w,CVPixelBufferGetWidthOfPlane(dst,0) == w,
+                    CVPixelBufferGetHeightOfPlane(src,0) == h,CVPixelBufferGetHeightOfPlane(dst,0) == h,
+                    CVPixelBufferGetWidthOfPlane(src,1) == w/2,CVPixelBufferGetWidthOfPlane(dst,1) == w/2,
+                    CVPixelBufferGetHeightOfPlane(src,1) == h/2,CVPixelBufferGetHeightOfPlane(dst,1) == h/2 else { throw F2Error("Invalid planes") }
+              let ss = CVPixelBufferGetBytesPerRowOfPlane(src,0),ds = CVPixelBufferGetBytesPerRowOfPlane(dst,0)
+              let cs = CVPixelBufferGetBytesPerRowOfPlane(src,1),cd = CVPixelBufferGetBytesPerRowOfPlane(dst,1)
+              guard cs >= w*2,cd >= w*2 else { throw F2Error("Invalid chroma stride") }
+              var count: UInt64 = 0, maxChange: Int32 = 0
+              let rc = vz_detail(sy.assumingMemoryBound(to:UInt16.self),ss,dy.assumingMemoryBound(to:UInt16.self),ds,Int32(w),Int32(h),Int32(mode),&count,&maxChange)
+              guard rc == 0 else { throw F2Error("Detail kernel failed") }
+              for row in 0..<(h/2) { memcpy(dc.advanced(by:row*cd),sc.advanced(by:row*cs),w*2) }
+              changed += count; peak = max(peak,maxChange)
+              // Copy only explicit static HLG color signaling. Encoder-generated DV metadata, if any, is not validated.
+              CVBufferRemoveAllAttachments(dst)
+              CVBufferSetAttachment(dst,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020,.shouldPropagate)
+              CVBufferSetAttachment(dst,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_2100_HLG,.shouldPropagate)
+              CVBufferSetAttachment(dst,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020,.shouldPropagate)
+              return dst
+          }
+          func sha256File(_ url: URL) throws -> String {
+              let handle = try FileHandle(forReadingFrom:url)
+              defer { try? handle.close() }
+              var digest = SHA256()
+              while let bytes = try handle.read(upToCount:1_048_576), !bytes.isEmpty { digest.update(data:bytes) }
+              return digest.finalize().map { String(format:"%02x",$0) }.joined()
+          }
+          func process(_ src: URL,_ folder: URL,_ rate: Int,_ seconds: Int,_ mode: Int) -> (URL?,URL) {
+              let start = Date()
+              let reportURL = folder.appendingPathComponent("F2B_RESULT.json")
+              let movie = folder.appendingPathComponent("VagueZen_F2B_"+["Off","Soft","Balanced","Strong","Ultra"][mode]+".mov")
+              var report: [String: Any] = ["stage":"F2B","status":"FAIL","requested_mbps":rate,"requested_seconds":seconds,
+                  "preview_video_only":true,"audio":"OMITTED_INTENTIONALLY","lut":"NOT_IMPLEMENTED","ultra_detail":["Off","Soft","Balanced","Strong","Ultra"][mode],"detail_algorithm":"LUMA_MULTISCALE_FIXED_POINT_V1","source_dv_attachments_copied":false,
+                  "dolby_vision":"NOT_VALIDATED_AFTER_PIXEL_PROCESSING","hardware_encoder":"NOT_VERIFIED_AVASSETWRITER",
+                  "thermal_start":ProcessInfo.processInfo.thermalState.rawValue]
+              var liveReader: AVAssetReader?
+              var liveWriter: AVAssetWriter?
+              var passed = false
+              do {
+                  try checkGuard(start)
+                  let asset = AVURLAsset(url:src)
+                  guard asset.tracks(withMediaType:.video).count == 1,let track = asset.tracks(withMediaType:.video).first else { throw F2Error("HOLD: expected exactly one video track") }
+                  let meta = try inspect(track)
+                  report["source"] = meta
+                  report["source_sha256"] = try sha256File(src)
+                  report["source_audio_tracks"] = asset.tracks(withMediaType:.audio).count
+                  guard isHLG10(meta) else { throw F2Error("HOLD_SOURCE: requires HEVC Main10 HLG BT.2020; no SDR/PQ relabeling") }
+                  let w = meta["width"] as! Int, h = meta["height"] as! Int
+                  guard w > 0,h > 0,w%2 == 0,h%2 == 0,max(w,h) <= 3840,min(w,h) <= 2160 else { throw F2Error("Unsupported dimensions") }
+                  let dur = CMTimeGetSeconds(track.timeRange.duration), fps = Double(track.nominalFrameRate)
+                  guard dur.isFinite,dur > 0,fps.isFinite,fps >= 1,fps <= 60.1 else { throw F2Error("Requires finite source duration and nominal FPS up to 60") }
+                  report["source_duration_seconds"] = dur
+                  let range = CMTimeRange(start:track.timeRange.start,duration:CMTime(seconds:min(dur,Double(seconds)),preferredTimescale:60000))
+                  let (r,o) = try readerFor(asset,track,range)
+                  liveReader = r
+                  let writer = try AVAssetWriter(outputURL:movie,fileType:.mov)
+                  liveWriter = writer
+                  let settings: [String: Any] = [AVVideoCodecKey:AVVideoCodecType.hevc,AVVideoWidthKey:w,AVVideoHeightKey:h,
+                      AVVideoColorPropertiesKey:[AVVideoColorPrimariesKey:AVVideoColorPrimaries_ITU_R_2020,
+                          AVVideoTransferFunctionKey:AVVideoTransferFunction_ITU_R_2100_HLG,AVVideoYCbCrMatrixKey:AVVideoYCbCrMatrix_ITU_R_2020],
+                      AVVideoCompressionPropertiesKey:[AVVideoAverageBitRateKey:rate*1_000_000,AVVideoProfileLevelKey:kVTProfileLevel_HEVC_Main10_AutoLevel as String]]
+                  guard writer.canApply(outputSettings:settings,forMediaType:.video) else { throw F2Error("Writer rejected Main10 settings") }
+                  let wi = AVAssetWriterInput(mediaType:.video,outputSettings:settings)
+                  wi.expectsMediaDataInRealTime = false
+                  wi.transform = track.preferredTransform
+                  let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput:wi,sourcePixelBufferAttributes:[kCVPixelBufferPixelFormatTypeKey as String:pixelType,kCVPixelBufferWidthKey as String:w,kCVPixelBufferHeightKey as String:h,kCVPixelBufferIOSurfacePropertiesKey as String:[:] as [String:Any]])
+                  guard writer.canAdd(wi) else { throw F2Error("Writer rejected input") }
+                  writer.add(wi)
+                  guard writer.startWriting() else { throw writer.error ?? F2Error("startWriting failed") }
+                  writer.startSession(atSourceTime:.zero)
+                  guard r.startReading() else { throw r.error ?? F2Error("startReading failed") }
+                  var first: CMTime?, last = CMTime.invalid, end = CMTime.zero
+                  var pts: [Double] = []
+                  var changed: UInt64 = 0, peak: Int32 = 0
+                  var detailSeconds = 0.0
+                  while true {
+                      try checkGuard(start)
+                      let more: Bool = try autoreleasepool {
+                          guard let s = o.copyNextSampleBuffer() else { return false }
+                          let p = try checkedPixel(s,w,h)
+                          let stamp = CMSampleBufferGetPresentationTimeStamp(s)
+                          guard stamp.isNumeric else { throw F2Error("Invalid input PTS") }
+                          if first == nil { first = stamp }
+                          let rel = CMTimeSubtract(stamp,first!)
+                          guard !last.isValid || CMTimeCompare(rel,last) > 0 else { throw F2Error("Non-monotonic input PTS") }
+                          while !wi.isReadyForMoreMediaData {
+                              try checkGuard(start)
+                              guard writer.status == .writing else { throw writer.error ?? F2Error("Writer stopped") }
+                              Thread.sleep(forTimeInterval:0.005)
+                          }
+                          let detailStart = ProcessInfo.processInfo.systemUptime
+                          let filtered = try detailBuffer(p,adaptor,mode,w,h,&changed,&peak)
+                          detailSeconds += ProcessInfo.processInfo.systemUptime-detailStart
+                          guard adaptor.append(filtered,withPresentationTime:rel) else { throw writer.error ?? F2Error("Append failed") }
+                          last = rel
+                          let d = CMSampleBufferGetDuration(s)
+                          end = CMTimeAdd(rel,d.isNumeric && CMTimeCompare(d,.zero)>0 ? d : CMTime(seconds:1/fps,preferredTimescale:60000))
+                          pts.append(CMTimeGetSeconds(rel))
+                          return true
+                      }
+                      if !more { break }
+                  }
+                  guard r.status == .completed,!pts.isEmpty else { throw r.error ?? F2Error("Input incomplete or empty") }
+                  report["submitted_frames"] = pts.count
+                  report["detail_seconds"] = detailSeconds
+                  report["detail_changed_luma_samples"] = changed
+                  report["detail_max_delta_10bit_codes"] = peak
+                  report["detail_total_luma_samples"] = UInt64(w)*UInt64(h)*UInt64(pts.count)
+                  guard peak <= Int32([0,5,8,12,16][mode]),mode != 0 || changed == 0 else { throw F2Error("Detail bound violation") }
+                  writer.endSession(atSourceTime:end)
+                  wi.markAsFinished()
+                  let done = DispatchSemaphore(value:0)
+                  writer.finishWriting { done.signal() }
+                  guard done.wait(timeout:.now()+45) == .success,writer.status == .completed else { throw writer.error ?? F2Error("Writer finish failed or timed out") }
+                  report["read_encode_seconds"] = Date().timeIntervalSince(start)
+                  let result = AVURLAsset(url:movie)
+                  guard let rt = result.tracks(withMediaType:.video).first else { throw F2Error("Missing output video") }
+                  let rm = try inspect(rt)
+                  report["output"] = rm
+                  guard isHLG10(rm),(rm["width"] as? Int) == w,(rm["height"] as? Int) == h,rt.preferredTransform == track.preferredTransform else { throw F2Error("Output format/transform verification failed") }
+                  let (vr,vo) = try readerFor(result,rt)
+                  liveReader = vr
+                  guard vr.startReading() else { throw vr.error ?? F2Error("Output verification reader failed") }
+                  var count = 0,maxError = 0.0
+                  var firstOut: CMTime?
+                  while true {
+                      try checkGuard(start)
+                      let more: Bool = try autoreleasepool {
+                          guard let s = vo.copyNextSampleBuffer() else { return false }
+                          _ = try checkedPixel(s,w,h)
+                          guard count < pts.count else { throw F2Error("Extra output frames") }
+                          let t = CMSampleBufferGetPresentationTimeStamp(s)
+                          if firstOut == nil { firstOut = t }
+                          let rel = CMTimeGetSeconds(CMTimeSubtract(t,firstOut!))
+                          guard rel.isFinite else { throw F2Error("Invalid output PTS") }
+                          maxError = max(maxError,abs(rel-pts[count]))
+                          count += 1
+                          return true
+                      }
+                      if !more { break }
+                  }
+                  report["decoded_frames"] = count
+                  report["max_relative_pts_error_seconds"] = maxError
+                  guard vr.status == .completed,count == pts.count,maxError <= 0.002 else { throw F2Error("Output frame/timestamp mismatch") }
+                  let outDur = CMTimeGetSeconds(result.duration)
+                  let attrs = try FileManager.default.attributesOfItem(atPath:movie.path)
+                  let bytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                  guard outDur.isFinite,outDur > 0,bytes > 0,abs(outDur-CMTimeGetSeconds(end)) <= 0.1 else { throw F2Error("Output duration or size invalid") }
+                  report["output_duration_seconds"] = outDur
+                  report["output_file_bytes"] = bytes
+                  report["output_container_mbps"] = Double(bytes)*8/1_000_000/outDur
+                  report["output_sha256"] = try sha256File(movie)
+                  report["status"] = "PASS_REAL_VIDEO_HLG_DETAIL_PREVIEW"
+                  passed = true
+              } catch {
+                  liveReader?.cancelReading()
+                  if liveWriter?.status == .writing { liveWriter?.cancelWriting() }
+                  try? FileManager.default.removeItem(at:movie)
+                  report["error"] = error.localizedDescription
+              }
+              report["thermal_end"] = ProcessInfo.processInfo.thermalState.rawValue
+              report["elapsed_seconds"] = Date().timeIntervalSince(start)
+              do {
+                  let data = try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys])
+                  try data.write(to:reportURL,options:.atomic)
+              } catch { passed = false; try? FileManager.default.removeItem(at:movie) }
+              return (passed ? movie : nil,reportURL)
+          }
+          final class Controller: UIViewController,UIDocumentPickerDelegate {
+              let log = UITextView(), pick = UIButton(type:.system), run = UIButton(type:.system), share = UIButton(type:.system)
+              let rates = UISegmentedControl(items:["60","80","100","120"]), lengths = UISegmentedControl(items:["1 sec","5 sec"])
+              let detail = UISegmentedControl(items:["Off","Soft","Balanced","Strong","Ultra"])
+              var input: URL?, outputs: [URL] = []
+              override func viewDidLoad() {
+                  super.viewDidLoad(); view.backgroundColor = .systemBackground
+                  let title = UILabel(); title.text = "VagueZen Real · F2B"; title.font = .boldSystemFont(ofSize:26)
+                  let desc = UILabel(); desc.text = "Original MOV/MP4 · HEVC HLG 10-bit\nLuma detail · silent · no LUT · DV not validated"; desc.numberOfLines = 0; desc.textColor = .secondaryLabel
+                  pick.setTitle("1. Import original video",for:.normal); run.setTitle("2. Run preview",for:.normal); share.setTitle("3. Share MOV + F2B_RESULT.json",for:.normal)
+                  pick.addTarget(self,action:#selector(importVideo),for:.touchUpInside); run.addTarget(self,action:#selector(runVideo),for:.touchUpInside); share.addTarget(self,action:#selector(shareFiles),for:.touchUpInside)
+                  rates.selectedSegmentIndex = 3; lengths.selectedSegmentIndex = 0; detail.selectedSegmentIndex = 0
+                  run.isEnabled = false; share.isEnabled = false; log.isEditable = false; log.font = .monospacedSystemFont(ofSize:12,weight:.regular)
+                  log.text = "Import an original HDR MOV from Files."
+                  let rateLabel = UILabel(); rateLabel.text = "Target bitrate (Mbps)"; rateLabel.font = .preferredFont(forTextStyle:.footnote)
+                  let lengthLabel = UILabel(); lengthLabel.text = "Preview duration"; lengthLabel.font = .preferredFont(forTextStyle:.footnote)
+                  let detailLabel = UILabel(); detailLabel.text = "Ultra Detail strength"; detailLabel.font = .preferredFont(forTextStyle:.footnote)
+                  let stack = UIStackView(arrangedSubviews:[title,desc,pick,rateLabel,rates,lengthLabel,lengths,detailLabel,detail,run,share,log]); stack.axis = .vertical; stack.spacing = 12; stack.translatesAutoresizingMaskIntoConstraints = false
+                  view.addSubview(stack); let s = view.safeAreaLayoutGuide
+                  NSLayoutConstraint.activate([stack.topAnchor.constraint(equalTo:s.topAnchor,constant:20),stack.leadingAnchor.constraint(equalTo:s.leadingAnchor,constant:16),stack.trailingAnchor.constraint(equalTo:s.trailingAnchor,constant:-16),stack.bottomAnchor.constraint(equalTo:s.bottomAnchor,constant:-12),pick.heightAnchor.constraint(equalToConstant:44),run.heightAnchor.constraint(equalToConstant:44),share.heightAnchor.constraint(equalToConstant:44)])
+              }
+              @objc func importVideo() {
+                  let p = UIDocumentPickerViewController(forOpeningContentTypes:[.movie,.mpeg4Movie,.quickTimeMovie],asCopy:true)
+                  p.delegate = self; p.allowsMultipleSelection = false; present(p,animated:true)
+              }
+              func documentPicker(_ controller: UIDocumentPickerViewController,didPickDocumentsAt urls: [URL]) {
+                  guard let u = urls.first else { return }
+                  guard ["mov","mp4"].contains(u.pathExtension.lowercased()) else { log.text = "Only MOV/MP4 supported"; return }
+                  let access = u.startAccessingSecurityScopedResource(); defer { if access { u.stopAccessingSecurityScopedResource() } }
+                  do {
+                      let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+                      try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+                      let local = folder.appendingPathComponent("original."+u.pathExtension.lowercased())
+                      try FileManager.default.copyItem(at:u,to:local)
+                      if let old = input { try? FileManager.default.removeItem(at:old.deletingLastPathComponent()) }
+                      input = local; outputs = []; share.isEnabled = false; run.isEnabled = true
+                      log.text = "Imported: "+u.lastPathComponent+"\nKeep foreground and cool."
+                  } catch { log.text = "Import failed: "+error.localizedDescription }
+              }
+              @objc func runVideo() {
+                  guard let source = input else { return }
+                  let rate = [60,80,100,120][rates.selectedSegmentIndex], secs = [1,5][lengths.selectedSegmentIndex], mode = detail.selectedSegmentIndex
+                  let folder = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("F2B-"+UUID().uuidString,isDirectory:true)
+                  do { try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true) } catch { log.text = error.localizedDescription; return }
+                  pick.isEnabled = false; run.isEnabled = false; share.isEnabled = false; rates.isEnabled = false; lengths.isEnabled = false; detail.isEnabled = false; log.text = "Processing original HDR preview. Keep foreground."
+                  DispatchQueue.global(qos:.userInitiated).async {
+                      let (movie,report) = process(source,folder,rate,secs,mode)
+                      DispatchQueue.main.async {
+                          self.outputs = [movie,Optional(report)].compactMap{$0}.filter{FileManager.default.fileExists(atPath:$0.path)}
+                          self.log.text = (try? String(contentsOf:report,encoding:.utf8)) ?? "Report write failed. No validated preview."
+                          self.pick.isEnabled = true; self.run.isEnabled = true; self.share.isEnabled = !self.outputs.isEmpty; self.rates.isEnabled = true; self.lengths.isEnabled = true; self.detail.isEnabled = true
+                      }
+                  }
+              }
+              @objc func shareFiles() {
+                  guard !outputs.isEmpty else { return }
+                  let v = UIActivityViewController(activityItems:outputs,applicationActivities:nil); v.popoverPresentationController?.sourceView = share; v.popoverPresentationController?.sourceRect = share.bounds; present(v,animated:true)
+              }
+          }
+          @main final class AppDelegate: UIResponder,UIApplicationDelegate {
+              var window: UIWindow?
+              func application(_ application: UIApplication,didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey:Any]? = nil) -> Bool {
+                  window = UIWindow(frame:UIScreen.main.bounds); window?.rootViewController = Controller(); window?.makeKeyAndVisible(); return true
+              }
+          }
+          SWIFT
+          python3 - "$app/Info.plist" <<'PY'
+          import plistlib,sys
+          with open(sys.argv[1],"wb") as f:
+              plistlib.dump({
+                  "CFBundleIdentifier":"org.vaguezen.realpreview",
+                  "CFBundleExecutable":"VagueZenReal",
+                  "CFBundleName":"VagueZenReal",
+                  "CFBundleDisplayName":"VagueZen Real",
+                  "CFBundlePackageType":"APPL",
+                  "CFBundleInfoDictionaryVersion":"6.0",
+                  "CFBundleDevelopmentRegion":"en",
+                  "CFBundleShortVersionString":"0.3.0",
+                  "CFBundleVersion":"2",
+                  "MinimumOSVersion":"17.0",
+                  "CFBundleSupportedPlatforms":["iPhoneOS"],
+                  "UIDeviceFamily":[1],
+                  "LSRequiresIPhoneOS":True,
+                  "UILaunchScreen":{},
+                  "UIFileSharingEnabled":True,
+                  "LSSupportsOpeningDocumentsInPlace":True,
+                  "UISupportedInterfaceOrientations":["UIInterfaceOrientationPortrait"]
+              },f)
+          PY
+          plutil -lint "$app/Info.plist"
+          xcrun --sdk iphoneos clang -O3 -Wall -Wextra -Werror -target arm64-apple-ios17.0 -isysroot "$sdk" -c "$out/source/detail.c" -o "$work/detail.o"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O \
+            -target arm64-apple-ios17.0 -sdk "$sdk" \
+            -framework UIKit -framework AVFoundation -framework VideoToolbox \
+            -framework CoreMedia -framework CoreVideo -framework UniformTypeIdentifiers \
+            -import-objc-header "$out/source/detail.h" "$work/detail.o" \
+            "$out/source/main.swift" -o "$app/VagueZenReal"
+          xcrun lipo "$app/VagueZenReal" -verify_arch arm64
+          xcrun otool -L "$app/VagueZenReal" > "$out/audit/dependencies.txt"
+          cp "$app/Info.plist" "$out/source/"
+          (cd "$work" && ditto -c -k --keepParent Payload "$out/VagueZenReal-F2B-unsigned.ipa")
+          unzip -tq "$out/VagueZenReal-F2B-unsigned.ipa"
+          (cd "$out" && shasum -a 256 VagueZenReal-F2B-unsigned.ipa source/main.swift source/Info.plist source/detail.c source/detail.h > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+          echo 'PASS unsigned build only; iPhone runtime NOT_TESTED'
+      - name: Upload F2B app and source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-StageF2B-Real-Video-iOS
+          path: dist-f2b/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-StageF2B-failure-diagnostics
+          path: dist-f2b/audit/
+          if-no-files-found: warn
+          retention-days: 7
