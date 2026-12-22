@@ -53,9 +53,13 @@ jobs:
               }
               let fmt = first as! CMFormatDescription
               let dims = CMVideoFormatDescriptionGetDimensions(fmt)
-              let ext = CMFormatDescriptionGetExtensions(fmt) as NSDictionary
+              guard let rawExtensions = CMFormatDescriptionGetExtensions(fmt) else {
+                  throw F2Error("HOLD: missing video format extensions")
+              }
+              let ext = rawExtensions as NSDictionary
               let atoms = ext[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? NSDictionary
-              let bytes = (atoms?["hvcC"] as? Data).map { Array($0) } ?? []
+              let hvccData: Data? = atoms?["hvcC"] as? Data
+              let bytes: [UInt8] = hvccData.map { [UInt8]($0) } ?? []
               let valid = bytes.count >= 23 && bytes[0] == 1
               let t = track.preferredTransform
               return ["codec":fourCC(CMFormatDescriptionGetMediaSubType(fmt)),
