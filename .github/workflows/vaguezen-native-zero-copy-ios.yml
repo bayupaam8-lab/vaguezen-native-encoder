@@ -1,0 +1,1623 @@
+name: VagueZen Stage F2E - Zero-copy IOSurface GPU optimization
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vaguezen-f2e-build
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - name: Prepare isolated F2E folders
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          mkdir -p "$app" "$out/source" "$out/audit"
+      - name: Write detail.h 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/detail.h" <<'VZ_SOURCE'
+          #ifndef VZ_DETAIL_H
+          #define VZ_DETAIL_H
+          #include <stdint.h>
+          #include <stddef.h>
+          // Native P010/x420 (10 significant bits in bits 15:6). Strides in bytes.
+          int32_t vz_detail(const uint16_t *src, size_t ss, uint16_t *dst, size_t ds,
+                            int32_t w, int32_t h, int32_t mode, uint64_t *changed, int32_t *peak);
+          #endif
+          VZ_SOURCE
+      - name: Write detail.c 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/detail.c" <<'VZ_SOURCE'
+          #include "detail.h"
+          #include <string.h>
+          #include <stdlib.h>
+          static inline int lo(int a,int b){return a<b?a:b;}
+          static inline int hi(int a,int b){return a>b?a:b;}
+          static inline int clamp(int a,int l,int r){return hi(l,lo(a,r));}
+          // Fixed-point gains, fine radius 1 / mid radius 2. No chroma or temporal changes.
+          static const int fine_gain[]={0,70,110,155,200};
+          static const int mid_gain[] ={0,25,45, 65, 85};
+          static const int max_delta[]={0, 5, 8, 12, 16};
+          int32_t vz_detail(const uint16_t *src,size_t ss,uint16_t *dst,size_t ds,int32_t w,int32_t h,int32_t mode,uint64_t *changed,int32_t *peak){
+              if(!src||!dst||src==dst||!changed||!peak||w<1||h<1||w>3840||h>3840||mode<0||mode>4||ss<(size_t)w*2||ds<(size_t)w*2||(ss&1)||(ds&1))return -1;
+              *changed=0;*peak=0;
+              for(int y=0;y<h;y++){
+                  const uint16_t *r=(const uint16_t*)((const char*)src+(size_t)y*ss);
+                  uint16_t *d=(uint16_t*)((char*)dst+(size_t)y*ds);
+                  if(!mode||y<2||y>=h-2||w<5){memcpy(d,r,(size_t)w*2);continue;}
+                  const uint16_t *u=(const uint16_t*)((const char*)r-ss),*v=(const uint16_t*)((const char*)r+ss);
+                  const uint16_t *u2=(const uint16_t*)((const char*)u-ss),*v2=(const uint16_t*)((const char*)v+ss);
+                  d[0]=r[0];d[1]=r[1];d[w-2]=r[w-2];d[w-1]=r[w-1];
+                  for(int x=2;x<w-2;x++){
+                      const int c=r[x]>>6;
+                      if(c<64||c>940){d[x]=r[x];continue;} // preserve foot/headroom verbatim
+                      const int a=r[x-1]>>6,b=r[x+1]>>6,t=u[x]>>6,z=v[x]>>6;
+                      const int mn=lo(c,lo(lo(a,b),lo(t,z))),mx=hi(c,hi(hi(a,b),hi(t,z)));
+                      const int f=c-(a+b+t+z+2)/4;
+                      const int m=c-((r[x-2]>>6)+(r[x+2]>>6)+(u2[x]>>6)+(v2[x]>>6)+2)/4;
+                      const int activity=mx-mn;
+                      // Soft noise gate and dark/bright protection (code-value domain, not scene-linear HDR).
+                      const int gate=clamp((activity-6)*16,0,256);
+                      const int tone=lo(clamp((c-64)*4,0,256),clamp((940-c)*4,0,256));
+                      int delta=(f*fine_gain[mode]+m*mid_gain[mode])/256;
+                      delta=(delta*gate)/256;delta=(delta*tone)/256;
+                      delta=clamp(delta,-max_delta[mode],max_delta[mode]);
+                      const int q=clamp(c+delta,hi(64,mn),lo(940,mx));
+                      if(q==c){d[x]=r[x];continue;}
+                      d[x]=(uint16_t)(q<<6);++*changed;*peak=hi(*peak,abs(q-c));
+                  }
+              }
+              return 0;
+          }
+          VZ_SOURCE
+      - name: Write LUT.swift 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/LUT.swift" <<'VZ_SOURCE'
+          import Foundation
+          
+          struct LUTError: LocalizedError {
+              let message: String
+              init(_ message: String) { self.message = message }
+              var errorDescription: String? { message }
+          }
+          struct HDRCube {
+              let size: Int
+              let values: [SIMD4<Float>]
+              let name: String
+              // Explicit contract: normalized non-linear R'G'B' in BT.2020 HLG, input AND output.
+              static func parse(_ data: Data, name: String) throws -> HDRCube {
+                  guard data.count <= 20_000_000, let raw = String(data: data, encoding: .utf8) else { throw LUTError("Invalid or oversized UTF-8 cube") }
+                  let text = raw.hasPrefix("\u{FEFF}") ? String(raw.dropFirst()) : raw
+                  var n: Int?, rows: [SIMD4<Float>] = [], seen = Set<String>()
+                  for line in text.split(whereSeparator: \.isNewline) {
+                      let clean = line.split(separator:"#",maxSplits:1,omittingEmptySubsequences:false)[0]
+                      let a = clean.split(whereSeparator: \.isWhitespace)
+                      guard let first = a.first else { continue }
+                      let key = String(first)
+                      if key == "TITLE" || key == "LUT_3D_SIZE" || key == "DOMAIN_MIN" || key == "DOMAIN_MAX" || key == "LUT_3D_INPUT_RANGE" {
+                          guard rows.isEmpty, seen.insert(key).inserted else { throw LUTError("Duplicate/late cube header: \(key)") }
+                          if key == "TITLE" { continue }
+                          if key == "LUT_3D_SIZE" {
+                              guard a.count == 2, let s = Int(a[1]), (2...65).contains(s) else { throw LUTError("LUT_3D_SIZE must be 2...65") }
+                              n = s; rows.reserveCapacity(s*s*s); continue
+                          }
+                          let expect: [Float] = key == "DOMAIN_MIN" ? [0,0,0] : key == "DOMAIN_MAX" ? [1,1,1] : [0,1]
+                          guard a.count == expect.count+1, zip(a.dropFirst(),expect).allSatisfy({ Float($0.0) == $0.1 }) else { throw LUTError("Only normalized 0...1 cube domains are supported") }
+                          continue
+                      }
+                      guard let s = n, a.count == 3, rows.count < s*s*s,
+                            let r = Float(a[0]), let g = Float(a[1]), let b = Float(a[2]),
+                            [r,g,b].allSatisfy({$0.isFinite && $0 >= 0 && $0 <= 1}) else { throw LUTError("Malformed cube, unsupported directive, or out-of-range RGB") }
+                      rows.append(SIMD4<Float>(r,g,b,0))
+                  }
+                  guard let s = n, rows.count == s*s*s else { throw LUTError("Cube entry count mismatch") }
+                  return HDRCube(size:s,values:rows,name:name)
+              }
+              static func clamp01(_ x: Float) -> Float { min(1,max(0,x)) }
+              static func builtin(_ preset: Int) -> HDRCube {
+                  let n = 33
+                  let names = ["Identity","VagueZen Vivid HDR - trial","Arkana Nature - trial"]
+                  var vals: [SIMD4<Float>] = []; vals.reserveCapacity(n*n*n)
+                  let sat: Float = preset == 1 ? 1.20 : 1.12
+                  let contrast: Float = preset == 1 ? 0.15 : 0.085
+                  for b in 0..<n { for g in 0..<n { for r in 0..<n {
+                      let p = SIMD3<Float>(Float(r),Float(g),Float(b))/Float(n-1)
+                      if preset == 0 { vals.append(SIMD4<Float>(p.x,p.y,p.z,0)); continue }
+                      let y = p.x*0.2627+p.y*0.6780+p.z*0.0593
+                      let target = clamp01(y + contrast*(y-0.5)*4*y*(1-y))
+                      let d = (p-SIMD3<Float>(repeating:y))*sat
+                      var scale: Float = 1
+                      for i in 0..<3 {
+                          if d[i] > 0 { scale = min(scale,(1-target)/d[i]) }
+                          if d[i] < 0 { scale = min(scale,-target/d[i]) }
+                      }
+                      let q = SIMD3<Float>(repeating:target) + d*max(0,scale)
+                      vals.append(SIMD4<Float>(clamp01(q.x),clamp01(q.y),clamp01(q.z),0))
+                  } } }
+                  return HDRCube(size:n,values:vals,name:names[preset])
+              }
+              // CPU reference for independent interpolation tests; red changes fastest in .cube.
+              func sample(_ p: SIMD3<Float>) -> SIMD3<Float> {
+                  let f = SIMD3<Float>(Self.clamp01(p.x),Self.clamp01(p.y),Self.clamp01(p.z))*Float(size-1)
+                  let i = SIMD3<Int>(Int(f.x),Int(f.y),Int(f.z)); let j = SIMD3<Int>(min(i.x+1,size-1),min(i.y+1,size-1),min(i.z+1,size-1))
+                  let t = f-SIMD3<Float>(Float(i.x),Float(i.y),Float(i.z))
+                  func at(_ r: Int,_ g: Int,_ b: Int) -> SIMD3<Float> { let v = values[r+size*(g+size*b)]; return SIMD3<Float>(v.x,v.y,v.z) }
+                  func mix(_ a: SIMD3<Float>,_ b: SIMD3<Float>,_ v: Float) -> SIMD3<Float> { a+(b-a)*v }
+                  return mix(mix(mix(at(i.x,i.y,i.z),at(j.x,i.y,i.z),t.x),mix(at(i.x,j.y,i.z),at(j.x,j.y,i.z),t.x),t.y),mix(mix(at(i.x,i.y,j.z),at(j.x,i.y,j.z),t.x),mix(at(i.x,j.y,j.z),at(j.x,j.y,j.z),t.x),t.y),t.z)
+              }
+          }
+          
+          // Portable scalar oracle for GPU self-test and host regression. P010 words, packed Y then UV.
+          enum HDRGradeReference {
+              static func smooth(_ a:Float,_ b:Float,_ x:Float)->Float { let t=HDRCube.clamp01((x-a)/(b-a)); return t*t*(3-2*t) }
+              static func apply(_ input:[UInt16],w:Int,h:Int,cube:HDRCube,strength:Int)->[UInt16] {
+                  precondition(w>0 && h>0 && w%2==0 && h%2==0 && input.count==w*h*3/2)
+                  if strength==0 { return input }
+                  var p=input
+                  let k=SIMD3<Float>(0.2627,0.6780,0.0593)
+                  func dot(_ a:SIMD3<Float>,_ b:SIMD3<Float>)->Float { a.x*b.x+a.y*b.y+a.z*b.z }
+                  func quant(_ x:Float,_ lo:Float,_ hi:Float)->UInt16 { UInt16(min(hi,max(lo,x.rounded()))) }
+                  for by in 0..<(h/2) { for bx in 0..<(w/2) {
+                      let i=by*2*w+bx*2, uv=w*h+by*w+bx*2
+                      let ids=[i,i+1,i+w,i+w+1], u=p[uv]>>6, v=p[uv+1]>>6
+                      if !(64...960).contains(u) || !(64...960).contains(v) { continue }
+                      let cb=(Float(u)-512)/896,cr=(Float(v)-512)/896
+                      var ds:[SIMD3<Float>]=[], ws:[Float]=[], legal=true
+                      for id in ids {
+                          let code=p[id]>>6
+                          if !(64...940).contains(code) {legal=false;break}
+                          let y=(Float(code)-64)/876,r=y+1.4746*cr,b=y+1.8814*cb,g=(y-0.2627*r-0.0593*b)/0.6780
+                          if [r,g,b].contains(where:{$0 < -0.00001 || $0 > 1.00001}) {legal=false;break}
+                          let rgb=SIMD3<Float>(HDRCube.clamp01(r),HDRCube.clamp01(g),HDRCube.clamp01(b))
+                          let hi=max(rgb.x,max(rgb.y,rgb.z)),lo=min(rgb.x,min(rgb.y,rgb.z))
+                          let warm=smooth(0.015,0.09,rgb.x-rgb.y)*smooth(0.005,0.06,rgb.y-rgb.z)
+                          let skin=warm*(1-smooth(0.23,0.48,hi-lo))*smooth(0.08,0.24,y)
+                          let weight=smooth(0.015,0.16,y)*(1-smooth(0.72,0.985,max(y,hi)))*(1-0.70*skin)*Float(strength)/100
+                          ds.append(cube.sample(rgb)-rgb);ws.append(weight)
+                      }
+                      if !legal {continue}
+                      var sum=SIMD2<Float>(repeating:0)
+                      for j in 0..<4 {
+                          let d=ds[j],dy=dot(d,k),old=p[ids[j]]>>6
+                          let q=quant(Float(old)+876*dy*ws[j],64,940)
+                          if q != old {p[ids[j]]=q<<6}
+                          sum+=SIMD2<Float>((d.z-dy)/1.8814,(d.x-dy)/1.4746)
+                      }
+                      let weight=ws.min() ?? 0
+                      let qu=quant(Float(u)+224*sum.x*weight,64,960),qv=quant(Float(v)+224*sum.y*weight,64,960)
+                      if qu != u {p[uv]=qu<<6};if qv != v {p[uv+1]=qv<<6}
+                  } }
+                  return p
+              }
+          }
+          VZ_SOURCE
+      - name: Write MetalGrade.swift 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/MetalGrade.swift" <<'VZ_SOURCE'
+          import Foundation
+          import Metal
+          import CoreVideo
+          
+          final class MetalGrade {
+              let device: MTLDevice
+              let queue: MTLCommandQueue
+              let pipeline: MTLComputePipelineState
+              let cubeBuffer: MTLBuffer
+              let frameBuffer: MTLBuffer
+              let cube: HDRCube
+              let width: Int, height: Int, strength: Int
+              private(set) var gpuSeconds: Double = 0
+              private(set) var processedFrames = 0
+              init(cube: HDRCube, width: Int, height: Int, strength: Int) throws {
+                  guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { throw LUTError("Metal GPU unavailable; no silent fallback") }
+                  let shaderURL = Bundle.main.bundleURL.appendingPathComponent("grade.metal")
+                  let source = try String(contentsOf:shaderURL,encoding:.utf8)
+                  let options = MTLCompileOptions(); options.fastMathEnabled = false
+                  let lib = try d.makeLibrary(source:source,options:options)
+                  guard let f = lib.makeFunction(name:"vz_grade") else { throw LUTError("Metal grade kernel missing") }
+                  let pipe = try d.makeComputePipelineState(function:f)
+                  guard let fb = d.makeBuffer(length:width*height*3,options:.storageModeShared) else { throw LUTError("Metal frame buffer allocation failed") }
+                  self.device=d; self.queue=q; self.pipeline=pipe; self.frameBuffer=fb
+                  self.cube=cube; self.width=width; self.height=height; self.strength=strength
+                  self.cubeBuffer = try Self.makeLUT(d,cube)
+                  try self.selfTest()
+              }
+              static func makeLUT(_ device: MTLDevice,_ cube: HDRCube) throws -> MTLBuffer {
+                  guard let buffer = cube.values.withUnsafeBufferPointer({ p in
+                      p.baseAddress.flatMap { device.makeBuffer(bytes:UnsafeRawPointer($0),length:p.count*MemoryLayout<SIMD4<Float>>.stride,options:.storageModeShared) }
+                  }) else { throw LUTError("Metal LUT buffer allocation failed") }
+                  return buffer
+              }
+              func dispatch(_ buffer: MTLBuffer,_ lut: MTLBuffer,_ w: Int,_ h: Int,_ n: Int,_ percent: Int) throws -> Double {
+                  guard let command=queue.makeCommandBuffer(), let encoder=command.makeComputeCommandEncoder() else { throw LUTError("Metal command allocation failed") }
+                  var config=SIMD4<UInt32>(UInt32(w),UInt32(h),UInt32(n),UInt32(percent))
+                  encoder.setComputePipelineState(pipeline); encoder.setBuffer(buffer,offset:0,index:0); encoder.setBuffer(lut,offset:0,index:1)
+                  encoder.setBytes(&config,length:MemoryLayout<SIMD4<UInt32>>.stride,index:2)
+                  let x=max(1,min(pipeline.threadExecutionWidth,pipeline.maxTotalThreadsPerThreadgroup)), y=max(1,min(8,pipeline.maxTotalThreadsPerThreadgroup/x))
+                  encoder.dispatchThreads(MTLSize(width:w/2,height:h/2,depth:1),threadsPerThreadgroup:MTLSize(width:x,height:y,depth:1))
+                  encoder.endEncoding(); command.commit(); command.waitUntilCompleted()
+                  guard command.status == .completed else { throw command.error ?? LUTError("Metal dispatch failed") }
+                  let t=command.gpuEndTime-command.gpuStartTime
+                  return t.isFinite && t>0 ? t : 0
+              }
+              func selfTest() throws {
+                  // Four 2x2 blocks: legal colored, gray midtone, black/white extremes and excursions.
+                  let y: [UInt16] = [400,400,350,350,400,400,350,350,64,940,30,400,64,940,400,400]
+                  let uv: [UInt16] = [480,560,512,512,512,512,512,512]
+                  let original=(y+uv).map { $0 << 6 }
+                  guard let b=device.makeBuffer(length:original.count*2,options:.storageModeShared) else { throw LUTError("GPU self-test allocation failed") }
+                  let identity=HDRCube.builtin(0), vivid=HDRCube.builtin(1)
+                  let il=try Self.makeLUT(device,identity), vl=try Self.makeLUT(device,vivid)
+                  func reset() { original.withUnsafeBufferPointer { p in _ = memcpy(b.contents(),p.baseAddress!,p.count*2) } }
+                  func read() -> [UInt16] { Array(UnsafeBufferPointer(start:b.contents().assumingMemoryBound(to:UInt16.self),count:original.count)) }
+                  reset(); _=try dispatch(b,il,4,4,identity.size,100)
+                  guard read()==original else { throw LUTError("GPU identity regression failed") }
+                  reset(); _=try dispatch(b,vl,4,4,vivid.size,0)
+                  guard read()==original else { throw LUTError("GPU zero-strength regression failed") }
+                  reset(); _=try dispatch(b,vl,4,4,vivid.size,100)
+                  let result=read()
+                  let expected=HDRGradeReference.apply(original,w:4,h:4,cube:vivid,strength:100)
+                  guard zip(result,expected).allSatisfy({ abs(Int($0.0 >> 6)-Int($0.1 >> 6)) <= 1 }) else { throw LUTError("GPU vs CPU reference regression failed") }
+                  guard result != original, [8,9,10,11,12,13,14,15,20,21,22,23].allSatisfy({result[$0]==original[$0]}),
+                      result.enumerated().allSatisfy({ i, v in i==10 || ((v & 63)==0 && (v>>6)>=64 && (v>>6)<=(i<16 ? 940:960)) }) else { throw LUTError("GPU active/guard/range regression failed") }
+              }
+              // F2D: reuse this class's packed frame buffer; avoid unpacking between detail and grade.
+              func applyPacked(_ buffer: MTLBuffer) throws {
+                  guard buffer === frameBuffer else { throw LUTError("Unexpected shared grading buffer") }
+                  gpuSeconds += try dispatch(buffer,cubeBuffer,width,height,cube.size,strength)
+                  processedFrames += 1
+              }
+              // In-place only on F2B's fresh output surface, not AVAssetReader memory.
+              func apply(_ p: CVPixelBuffer) throws {
+                  guard CVPixelBufferGetPlaneCount(p)==2,CVPixelBufferGetWidth(p)==width,CVPixelBufferGetHeight(p)==height,
+                      CVPixelBufferGetPixelFormatType(p)==kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange else { throw LUTError("Unexpected grade pixel layout") }
+                  guard CVPixelBufferLockBaseAddress(p,[])==kCVReturnSuccess else { throw LUTError("Grade surface lock failed") }
+                  defer { CVPixelBufferUnlockBaseAddress(p,[]) }
+                  guard let y=CVPixelBufferGetBaseAddressOfPlane(p,0),let uv=CVPixelBufferGetBaseAddressOfPlane(p,1) else { throw LUTError("Grade surface missing planes") }
+                  let sy=CVPixelBufferGetBytesPerRowOfPlane(p,0),sc=CVPixelBufferGetBytesPerRowOfPlane(p,1), row=width*2, base=frameBuffer.contents()
+                  guard sy>=row,sc>=row else { throw LUTError("Grade surface invalid stride") }
+                  for r in 0..<height { memcpy(base.advanced(by:r*row),y.advanced(by:r*sy),row) }
+                  for r in 0..<(height/2) { memcpy(base.advanced(by:(height+r)*row),uv.advanced(by:r*sc),row) }
+                  gpuSeconds += try dispatch(frameBuffer,cubeBuffer,width,height,cube.size,strength)
+                  for r in 0..<height { memcpy(y.advanced(by:r*sy),base.advanced(by:r*row),row) }
+                  for r in 0..<(height/2) { memcpy(uv.advanced(by:r*sc),base.advanced(by:(height+r)*row),row) }
+                  processedFrames += 1
+              }
+          }
+          VZ_SOURCE
+      - name: Write grade.metal 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/grade.metal" <<'VZ_SOURCE'
+          #include <metal_stdlib>
+          using namespace metal;
+          constant float3 kY = float3(0.2627f,0.6780f,0.0593f);
+          inline float3 lookupCube(device const float4 *lut,uint n,float3 rgb) {
+              float3 p=clamp(rgb,0.0f,1.0f)*float(n-1);
+              uint3 a=uint3(p), b=min(a+1,uint3(n-1)); float3 t=p-float3(a);
+              float3 c00=mix(lut[a.x+n*(a.y+n*a.z)].xyz,lut[b.x+n*(a.y+n*a.z)].xyz,t.x);
+              float3 c10=mix(lut[a.x+n*(b.y+n*a.z)].xyz,lut[b.x+n*(b.y+n*a.z)].xyz,t.x);
+              float3 c01=mix(lut[a.x+n*(a.y+n*b.z)].xyz,lut[b.x+n*(a.y+n*b.z)].xyz,t.x);
+              float3 c11=mix(lut[a.x+n*(b.y+n*b.z)].xyz,lut[b.x+n*(b.y+n*b.z)].xyz,t.x);
+              return mix(mix(c00,c10,t.y),mix(c01,c11,t.y),t.z);
+          }
+          inline float3 toRGB(float y,float cb,float cr) {
+              float r=y+1.4746f*cr, b=y+1.8814f*cb;
+              return float3(r,(y-0.2627f*r-0.0593f*b)/0.6780f,b);
+          }
+          inline float guardWeight(float3 rgb,float y) {
+              float hi=max(rgb.r,max(rgb.g,rgb.b)), lo=min(rgb.r,min(rgb.g,rgb.b));
+              float shadow=smoothstep(0.015f,0.16f,y);
+              float highlight=1.0f-smoothstep(0.72f,0.985f,max(y,hi));
+              // Conservative warm-hue protection, not skin segmentation.
+              float warm=smoothstep(0.015f,0.09f,rgb.r-rgb.g)*smoothstep(0.005f,0.06f,rgb.g-rgb.b);
+              float saturation=hi-lo;
+              float skin=warm*(1.0f-smoothstep(0.23f,0.48f,saturation))*smoothstep(0.08f,0.24f,y);
+              return shadow*highlight*(1.0f-0.70f*skin);
+          }
+          // One thread owns one 2x2 Y block + one UV pair; no overlapping reads/writes.
+          kernel void vz_grade(device ushort *p [[buffer(0)]],device const float4 *lut [[buffer(1)]],constant uint4 &cfg [[buffer(2)]],uint2 xy [[thread_position_in_grid]]) {
+              uint w=cfg.x,h=cfg.y,n=cfg.z;
+              if (xy.x>=w/2 || xy.y>=h/2 || cfg.w==0) return;
+              uint i=xy.y*2*w+xy.x*2, uv=w*h+xy.y*w+xy.x*2;
+              uint ids[4]={i,i+1,i+w,i+w+1};
+              uint u=p[uv]>>6,v=p[uv+1]>>6;
+              if (u<64 || u>960 || v<64 || v>960) return;
+              float cb=(float(u)-512.0f)/896.0f,cr=(float(v)-512.0f)/896.0f;
+              float3 deltas[4]; float weights[4]; float chromaWeight=1.0f;
+              uint original[4];
+              for (uint j=0;j<4;j++) {
+                  uint code=p[ids[j]]>>6; original[j]=code;
+                  if (code<64 || code>940) return;
+                  float y=(float(code)-64.0f)/876.0f;
+                  float3 rgb=toRGB(y,cb,cr);
+                  // Preserve excursions rather than clipping non-legal RGB into LUT domain.
+                  if (any(rgb<float3(-0.00001f)) || any(rgb>float3(1.00001f))) return;
+                  rgb=clamp(rgb,0.0f,1.0f);
+                  deltas[j]=lookupCube(lut,n,rgb)-rgb;
+                  weights[j]=guardWeight(rgb,y)*(float(cfg.w)/100.0f);
+                  chromaWeight=min(chromaWeight,weights[j]);
+              }
+              float2 sum=float2(0.0f);
+              for (uint j=0;j<4;j++) {
+                  float dy=dot(deltas[j],kY);
+                  uint yout=uint(clamp(round(float(original[j])+876.0f*dy*weights[j]),64.0f,940.0f));
+                  if (yout!=original[j]) p[ids[j]]=ushort(yout<<6);
+                  sum+=float2((deltas[j].b-dy)/1.8814f,(deltas[j].r-dy)/1.4746f);
+              }
+              float2 delta=224.0f*sum*chromaWeight;
+              uint uout=uint(clamp(round(float(u)+delta.x),64.0f,960.0f)),vout=uint(clamp(round(float(v)+delta.y),64.0f,960.0f));
+              if (uout!=u) p[uv]=ushort(uout<<6);
+              if (vout!=v) p[uv+1]=ushort(vout<<6);
+          }
+          VZ_SOURCE
+      - name: Write LUTTests.swift 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/LUTTests.swift" <<'VZ_SOURCE'
+          import Foundation
+          @main struct LUTTests {
+              static func main() throws {
+                  var tests=0
+                  func check(_ cond: @autoclosure ()->Bool,_ label:String) { guard cond() else { fatalError("FAIL: "+label) }; tests+=1 }
+                  let body="0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+                  let raw="TITLE \"HLG identity\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n"+body
+                  let cube=try HDRCube.parse(Data(raw.utf8),name:"identity")
+                  check(cube.size==2 && cube.values.count==8,"identity cube parse")
+                  for r in [Float(0),0.15,0.43,0.85,1] { for g in [Float(0),0.33,1] { for b in [Float(0),0.71,1] {
+                      let p=SIMD3<Float>(r,g,b),q=cube.sample(p); check(abs(p.x-q.x)<0.000002 && abs(p.y-q.y)<0.000002 && abs(p.z-q.z)<0.000002,"trilinear identity")
+                  } } }
+                  let malformed=["", "LUT_1D_SIZE 2\n"+body,"LUT_3D_SIZE 1\n"+body,"LUT_3D_SIZE 66\n"+body,raw+"0 0 0\n",raw.replacingOccurrences(of:"DOMAIN_MIN 0 0 0",with:"DOMAIN_MIN -1 0 0"),raw.replacingOccurrences(of:"DOMAIN_MAX 1 1 1",with:"DOMAIN_MAX 1 2 1"),raw.replacingOccurrences(of:"1 0 0\n",with:"nan 0 0\n"),raw.replacingOccurrences(of:"1 0 0\n",with:"1.1 0 0\n"),raw.replacingOccurrences(of:"LUT_3D_SIZE 2",with:"LUT_3D_SIZE 2\nLUT_3D_SIZE 2"),String(raw.dropLast(8)),"LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE -1 1\n"+body,raw+"DOMAIN_MIN 0 0 0\n"]
+                  for (i,s) in malformed.enumerated() { check((try? HDRCube.parse(Data(s.utf8),name:"bad"))==nil,"malformed rejected \(i)") }
+                  let bom=try HDRCube.parse(Data(("\u{FEFF}"+raw.replacingOccurrences(of:"\n",with:"\r\n")).utf8),name:"BOM CRLF")
+                  check(bom.values==cube.values,"BOM/CRLF")
+                  let id=HDRCube.builtin(0), vivid=HDRCube.builtin(1), arkana=HDRCube.builtin(2)
+                  for c in [id,vivid,arkana] {
+                      check(c.size==33 && c.values.count==35937,"33^3 table")
+                      check(c.values.allSatisfy({v in [v.x,v.y,v.z].allSatisfy{$0.isFinite && $0>=0 && $0<=1}}),"gamut and finite")
+                      check(c.values.first==SIMD4<Float>(0,0,0,0) && c.values.last==SIMD4<Float>(1,1,1,0),"black white endpoints")
+                  }
+                  let y:[UInt16]=[400,400,350,350,400,400,350,350,64,940,30,400,64,940,400,400]
+                  let uv:[UInt16]=[480,560,512,512,512,512,512,512]
+                  let p=(y+uv).map{$0<<6}
+                  check(HDRGradeReference.apply(p,w:4,h:4,cube:cube,strength:100)==p,"imported identity no change")
+                  check(HDRGradeReference.apply(p,w:4,h:4,cube:id,strength:100)==p,"builtin identity no change")
+                  check(HDRGradeReference.apply(p,w:4,h:4,cube:vivid,strength:0)==p,"zero strength exact")
+                  for c in [vivid,arkana] {
+                      let q=HDRGradeReference.apply(p,w:4,h:4,cube:c,strength:100)
+                      check(q != p,"active changes pixels")
+                      check([8,9,10,11,12,13,14,15,20,21,22,23].allSatisfy({q[$0]==p[$0]}),"black white excursions preserved")
+                      check(q.enumerated().allSatisfy({i,v in i==10 || ((v&63)==0 && (v>>6)>=64 && (v>>6)<=(i<16 ? 940:960))}),"legal P010 codes")
+                      let half=HDRGradeReference.apply(p,w:4,h:4,cube:c,strength:50)
+                      check(zip(half,p).map{abs(Int($0.0>>6)-Int($0.1>>6))}.reduce(0,+) <= zip(q,p).map{abs(Int($0.0>>6)-Int($0.1>>6))}.reduce(0,+),"strength monotonic aggregate")
+                  }
+                  check(HDRGradeReference.apply(p,w:4,h:4,cube:vivid,strength:100) != HDRGradeReference.apply(p,w:4,h:4,cube:arkana,strength:100),"builtins distinct")
+                  print("PASS \(tests) host assertions (parser, LUT, scalar reference); GPU runtime NOT_TESTED")
+              }
+          }
+          VZ_SOURCE
+      - name: Write main.swift 1/3
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/main.swift" <<'VZ_SOURCE'
+          import UIKit
+          import UniformTypeIdentifiers
+          import AVFoundation
+          import VideoToolbox
+          import CoreMedia
+          import CoreVideo
+          import CryptoKit
+          import Darwin
+          
+          // F2E: bounded direct IOSurface path with F2D packed reference and one encode.
+          struct F2Error: LocalizedError {
+              let message: String
+              init(_ message: String) { self.message = message }
+              var errorDescription: String? { message }
+          }
+          let pixelType = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+          func checkGuard(_ start: Date) throws {
+              let state = ProcessInfo.processInfo.thermalState
+              if state == .serious || state == .critical { throw F2Error("STOPPED_THERMAL") }
+              if Date().timeIntervalSince(start) > 300 { throw F2Error("STOPPED_TIMEOUT") }
+          }
+          func fourCC(_ n: UInt32) -> String {
+              String(bytes: [UInt8(truncatingIfNeeded:n >> 24),UInt8(truncatingIfNeeded:n >> 16),UInt8(truncatingIfNeeded:n >> 8),UInt8(truncatingIfNeeded:n)],encoding:.ascii) ?? String(n)
+          }
+          func inspect(_ track: AVAssetTrack) throws -> [String: Any] {
+              guard track.formatDescriptions.count == 1, let first = track.formatDescriptions.first else {
+                  throw F2Error("HOLD: missing or multiple video format descriptions")
+              }
+              let fmt = first as! CMFormatDescription
+              let dims = CMVideoFormatDescriptionGetDimensions(fmt)
+              guard let rawExtensions = CMFormatDescriptionGetExtensions(fmt) else {
+                  throw F2Error("HOLD: missing video format extensions")
+              }
+              let ext = rawExtensions as NSDictionary
+              let atoms = ext[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? NSDictionary
+              let hvccData: Data? = atoms?["hvcC"] as? Data
+              let bytes: [UInt8] = hvccData.map { [UInt8]($0) } ?? []
+              let valid = bytes.count >= 23 && bytes[0] == 1
+              let t = track.preferredTransform
+              return ["codec":fourCC(CMFormatDescriptionGetMediaSubType(fmt)),
+                      "width":Int(dims.width), "height":Int(dims.height),
+                      "nominal_fps":track.nominalFrameRate.isFinite ? Double(track.nominalFrameRate) : -1,
+                      "estimated_bitrate":track.estimatedDataRate.isFinite ? Double(track.estimatedDataRate) : -1,
+                      "primaries":ext[kCMFormatDescriptionExtension_ColorPrimaries] as? String ?? "UNKNOWN",
+                      "transfer":ext[kCMFormatDescriptionExtension_TransferFunction] as? String ?? "UNKNOWN",
+                      "matrix":ext[kCMFormatDescriptionExtension_YCbCrMatrix] as? String ?? "UNKNOWN",
+                      "full_range":ext[kCMFormatDescriptionExtension_FullRangeVideo] as? Bool ?? false,
+                      "range_flag_present":ext[kCMFormatDescriptionExtension_FullRangeVideo] != nil,
+                      "hvcc_present":valid, "profile":valid ? Int(bytes[1]&31) : -1,
+                      "tier":valid ? Int((bytes[1]>>5)&1) : -1,
+                      "level":valid ? Int(bytes[12]) : -1,
+                      "luma_bit_depth":valid ? Int(bytes[17]&7)+8 : -1,
+                      "chroma_bit_depth":valid ? Int(bytes[18]&7)+8 : -1,
+                      "dv_config_atom_present":atoms?["dvcC"] != nil || atoms?["dvvC"] != nil || atoms?["dvwC"] != nil,
+                      "transform":[Double(t.a),Double(t.b),Double(t.c),Double(t.d),Double(t.tx),Double(t.ty)]]
+          }
+          func isHLG10(_ m: [String: Any]) -> Bool {
+              ["hvc1","hev1","dvh1","dvhe"].contains(m["codec"] as? String ?? "") &&
+              (m["profile"] as? Int) == 2 && (m["luma_bit_depth"] as? Int) == 10 && (m["chroma_bit_depth"] as? Int) == 10 &&
+              (m["primaries"] as? String) == (kCVImageBufferColorPrimaries_ITU_R_2020 as String) &&
+              (m["transfer"] as? String) == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) &&
+              (m["matrix"] as? String) == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) &&
+              (m["full_range"] as? Bool) == false
+          }
+          func readerFor(_ asset: AVAsset,_ track: AVAssetTrack,_ range: CMTimeRange? = nil) throws -> (AVAssetReader, AVAssetReaderTrackOutput) {
+              let r = try AVAssetReader(asset: asset)
+              let o = AVAssetReaderTrackOutput(track:track,outputSettings:[kCVPixelBufferPixelFormatTypeKey as String:pixelType,kCVPixelBufferMetalCompatibilityKey as String:true,kCVPixelBufferIOSurfacePropertiesKey as String:[:] as [String:Any]])
+              o.alwaysCopiesSampleData = false
+              guard r.canAdd(o) else { throw F2Error("Reader rejected 10-bit output") }
+              r.add(o)
+              if let range = range { r.timeRange = range }
+              return (r,o)
+          }
+          func checkedPixel(_ s: CMSampleBuffer,_ w: Int,_ h: Int) throws -> CVPixelBuffer {
+              guard let p = CMSampleBufferGetImageBuffer(s),CVPixelBufferGetPixelFormatType(p) == pixelType,
+                    CVPixelBufferGetWidth(p) == w,CVPixelBufferGetHeight(p) == h else { throw F2Error("Unexpected decoded pixel format/dimensions") }
+              return p
+          }
+          // Separate destination surface; never mutate AVAssetReader buffers or forward source DV attachments.
+          func detailBuffer(_ src: CVPixelBuffer,_ adaptor: AVAssetWriterInputPixelBufferAdaptor,_ mode: Int,_ w: Int,_ h: Int,_ changed: inout UInt64,_ peak: inout Int32) throws -> CVPixelBuffer {
+              guard let pool = adaptor.pixelBufferPool else { throw F2Error("Missing writer pixel buffer pool") }
+              var target: CVPixelBuffer?
+              let allocation = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault,pool,&target)
+              guard allocation == kCVReturnSuccess,let dst = target else { throw F2Error("Pixel buffer allocation failed: \(allocation)") }
+              guard CVPixelBufferGetPixelFormatType(dst) == pixelType,CVPixelBufferGetWidth(dst) == w,CVPixelBufferGetHeight(dst) == h,
+                    CVPixelBufferGetPlaneCount(src) == 2,CVPixelBufferGetPlaneCount(dst) == 2 else { throw F2Error("Unexpected detail surface layout") }
+              guard CVPixelBufferLockBaseAddress(src,.readOnly) == kCVReturnSuccess else { throw F2Error("Source lock failed") }
+              defer { CVPixelBufferUnlockBaseAddress(src,.readOnly) }
+              guard CVPixelBufferLockBaseAddress(dst,[]) == kCVReturnSuccess else { throw F2Error("Destination lock failed") }
+              defer { CVPixelBufferUnlockBaseAddress(dst,[]) }
+              guard let sy = CVPixelBufferGetBaseAddressOfPlane(src,0),let dy = CVPixelBufferGetBaseAddressOfPlane(dst,0),
+                    let sc = CVPixelBufferGetBaseAddressOfPlane(src,1),let dc = CVPixelBufferGetBaseAddressOfPlane(dst,1),
+                    CVPixelBufferGetWidthOfPlane(src,0) == w,CVPixelBufferGetWidthOfPlane(dst,0) == w,
+                    CVPixelBufferGetHeightOfPlane(src,0) == h,CVPixelBufferGetHeightOfPlane(dst,0) == h,
+                    CVPixelBufferGetWidthOfPlane(src,1) == w/2,CVPixelBufferGetWidthOfPlane(dst,1) == w/2,
+                    CVPixelBufferGetHeightOfPlane(src,1) == h/2,CVPixelBufferGetHeightOfPlane(dst,1) == h/2 else { throw F2Error("Invalid planes") }
+              let ss = CVPixelBufferGetBytesPerRowOfPlane(src,0),ds = CVPixelBufferGetBytesPerRowOfPlane(dst,0)
+              let cs = CVPixelBufferGetBytesPerRowOfPlane(src,1),cd = CVPixelBufferGetBytesPerRowOfPlane(dst,1)
+              guard cs >= w*2,cd >= w*2 else { throw F2Error("Invalid chroma stride") }
+              var count: UInt64 = 0, maxChange: Int32 = 0
+              let rc = vz_detail(sy.assumingMemoryBound(to:UInt16.self),ss,dy.assumingMemoryBound(to:UInt16.self),ds,Int32(w),Int32(h),Int32(mode),&count,&maxChange)
+              guard rc == 0 else { throw F2Error("Detail kernel failed") }
+              for row in 0..<(h/2) { memcpy(dc.advanced(by:row*cd),sc.advanced(by:row*cs),w*2) }
+              changed += count; peak = max(peak,maxChange)
+              // Copy only explicit static HLG color signaling. Encoder-generated DV metadata, if any, is not validated.
+              CVBufferRemoveAllAttachments(dst)
+              CVBufferSetAttachment(dst,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020,.shouldPropagate)
+              CVBufferSetAttachment(dst,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_2100_HLG,.shouldPropagate)
+              CVBufferSetAttachment(dst,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020,.shouldPropagate)
+              return dst
+          }
+          func sha256File(_ url: URL) throws -> String {
+              let handle = try FileHandle(forReadingFrom:url)
+              defer { try? handle.close() }
+              var digest = SHA256()
+              while let bytes = try handle.read(upToCount:1_048_576), !bytes.isEmpty { digest.update(data:bytes) }
+              return digest.finalize().map { String(format:"%02x",$0) }.joined()
+          }
+          func process(_ src: URL,_ folder: URL,_ rate: Int,_ seconds: Int,_ mode: Int,_ cube: HDRCube?,_ strength: Int,_ importedSHA: String?,_ backend: Int) -> (URL?,URL) {
+              let start = Date()
+              let reportURL = folder.appendingPathComponent("F2E_RESULT.json")
+              let movie = folder.appendingPathComponent("VagueZen_F2E_"+["Off","Soft","Balanced","Strong","Ultra"][mode]+".mov")
+              var report: [String: Any] = ["stage":"F2E","status":"FAIL","requested_mbps":rate,"requested_seconds":seconds,
+                  "preview_video_only":true,"audio":"OMITTED_INTENTIONALLY","lut":cube?.name ?? "Off","ultra_detail":["Off","Soft","Balanced","Strong","Ultra"][mode],"detail_algorithm":"LUMA_MULTISCALE_FIXED_POINT_V1","source_dv_attachments_copied":false,
+                  "dolby_vision":"NOT_VALIDATED_AFTER_PIXEL_PROCESSING","hardware_encoder":"NOT_VERIFIED_AVASSETWRITER",
+                  "thermal_start":ProcessInfo.processInfo.thermalState.rawValue]
+              var liveReader: AVAssetReader?
+              var liveWriter: AVAssetWriter?
+              var passed = false
+              do {
+                  try checkGuard(start)
+                  let asset = AVURLAsset(url:src)
+                  guard asset.tracks(withMediaType:.video).count == 1,let track = asset.tracks(withMediaType:.video).first else { throw F2Error("HOLD: expected exactly one video track") }
+                  let meta = try inspect(track)
+                  report["source"] = meta
+                  report["source_sha256"] = try sha256File(src)
+                  report["source_audio_tracks"] = asset.tracks(withMediaType:.audio).count
+                  guard isHLG10(meta) else { throw F2Error("HOLD_SOURCE: requires HEVC Main10 HLG BT.2020; no SDR/PQ relabeling") }
+                  let w = meta["width"] as! Int, h = meta["height"] as! Int
+                  guard w > 0,h > 0,w%2 == 0,h%2 == 0,max(w,h) <= 3840,min(w,h) <= 2160 else { throw F2Error("Unsupported dimensions") }
+                  let dur = CMTimeGetSeconds(track.timeRange.duration), fps = Double(track.nominalFrameRate)
+                  guard dur.isFinite,dur > 0,fps.isFinite,fps >= 1,fps <= 60.1 else { throw F2Error("Requires finite source duration and nominal FPS up to 60") }
+                  report["source_duration_seconds"] = dur
+                  report["grade_domain"] = "BT2020_HLG_NONLINEAR_RGB_NORMALIZED_0_1"
+                  report["grade_strength_percent"] = cube == nil ? 0 : strength
+                  report["grade_backend"] = cube == nil ? "BYPASS" : "METAL_COMPUTE_SHARED_BUFFER"
+                  report["detail_backend"] = mode == 0 ? "F2B_CPU_BYPASS" : (backend == 1 ? "F2B_CPU_FIXED_POINT_UNCHANGED" : "METAL_FIXED_POINT_V1")
+                  report["detail_backend_requested"] = ["GPU","CPU","Verify","Packed"][backend]
+                  report["grade_order"] = "DETAIL_THEN_LUT_THEN_SINGLE_HEVC_ENCODE"
+                  report["grade_chroma_model"] = "2X2_SHARED_CHROMA_APPROXIMATION"
+                  report["grade_skin_protection"] = "WARM_HUE_HEURISTIC_NOT_SEGMENTATION"
+                  if let cube = cube {
+                      report["lut_size"] = cube.size
+                      report["lut_sha256_float4"] = cube.values.withUnsafeBufferPointer { p in
+                          let bytes = Data(bytes:p.baseAddress!,count:p.count*MemoryLayout<SIMD4<Float>>.stride)
+                          return SHA256.hash(data:bytes).map { String(format:"%02x",$0) }.joined()
+                      }
+                      report["imported_cube_sha256"] = importedSHA
+                  }
+                  let grader: MetalGrade? = try cube.map { try MetalGrade(cube:$0,width:w,height:h,strength:strength) }
+                  report["grade_gpu_self_test"] = grader == nil ? "NOT_RUN_BYPASS" : "PASS"
+                  let gpuDetail: MetalDetail? = (mode != 0 && backend != 1) ? try MetalDetail(width:w,height:h,grader:grader,verifyAll:backend==2) : nil
+                  report["detail_gpu_self_test"] = gpuDetail == nil ? "NOT_RUN" : "PASS"
+                  report["detail_gpu_self_test_cases"] = gpuDetail?.selfTestCases ?? 0
+                  report["detail_parity_scope"] = gpuDetail == nil ? "NOT_RUN_CPU" : (backend==2 ? "ALL_REAL_FRAMES" : "FIRST_REAL_FRAME")
+                  report["detail_grade_shared_buffer"] = gpuDetail != nil && grader != nil
+                  report["detail_grade_intermediate_surface_roundtrip"] = gpuDetail != nil && grader != nil ? "ELIMINATED" : "NOT_APPLICABLE_OR_CPU_PATH"
+                  let direct:MetalSurface? = (backend==0 || backend==2) ? try MetalSurface(width:w,height:h,mode:mode,cube:cube,strength:strength,verifyAll:backend==2,reference:gpuDetail,grader:grader) : nil
+                  defer { direct?.waitAll() }
+                  report["pipeline"] = direct == nil ? "F2D_PACKED_REFERENCE" : "IOSURFACE_DIRECT_TEXTURE_FIFO"
+                  report["hardware_decode_capability"] = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+                  report["hardware_encoder"] = "NOT_VERIFIED_AVASSETWRITER"
+                  try checkGuard(start)
+                  let range = CMTimeRange(start:track.timeRange.start,duration:CMTime(seconds:min(dur,Double(seconds)),preferredTimescale:60000))
+                  let (r,o) = try readerFor(asset,track,range)
+                  liveReader = r
+                  let writer = try AVAssetWriter(outputURL:movie,fileType:.mov)
+                  liveWriter = writer
+                  let settings: [String: Any] = [AVVideoCodecKey:AVVideoCodecType.hevc,AVVideoWidthKey:w,AVVideoHeightKey:h,
+                      AVVideoColorPropertiesKey:[AVVideoColorPrimariesKey:AVVideoColorPrimaries_ITU_R_2020,
+                          AVVideoTransferFunctionKey:AVVideoTransferFunction_ITU_R_2100_HLG,AVVideoYCbCrMatrixKey:AVVideoYCbCrMatrix_ITU_R_2020],
+                      AVVideoCompressionPropertiesKey:[AVVideoAverageBitRateKey:rate*1_000_000,AVVideoProfileLevelKey:kVTProfileLevel_HEVC_Main10_AutoLevel as String]]
+                  guard writer.canApply(outputSettings:settings,forMediaType:.video) else { throw F2Error("Writer rejected Main10 settings") }
+                  let wi = AVAssetWriterInput(mediaType:.video,outputSettings:settings)
+                  wi.expectsMediaDataInRealTime = false
+                  wi.transform = track.preferredTransform
+                  let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput:wi,sourcePixelBufferAttributes:[kCVPixelBufferPixelFormatTypeKey as String:pixelType,kCVPixelBufferWidthKey as String:w,kCVPixelBufferHeightKey as String:h,kCVPixelBufferMetalCompatibilityKey as String:true,kCVPixelBufferIOSurfacePropertiesKey as String:[:] as [String:Any]])
+                  guard writer.canAdd(wi) else { throw F2Error("Writer rejected input") }
+                  writer.add(wi)
+                  guard writer.startWriting() else { throw writer.error ?? F2Error("startWriting failed") }
+                  writer.startSession(atSourceTime:.zero)
+                  guard r.startReading() else { throw r.error ?? F2Error("startReading failed") }
+                  var first: CMTime?, last = CMTime.invalid, end = CMTime.zero
+                  var pts: [Double] = []
+                  var changed: UInt64 = 0, peak: Int32 = 0
+                  var detailSeconds = 0.0, gradeSeconds = 0.0
+                  func appendReady(_ p:CVPixelBuffer,_ stamp:CMTime) throws {
+                      try checkGuard(start)
+                      while !wi.isReadyForMoreMediaData {
+                          try checkGuard(start)
+                          guard writer.status == .writing else { throw writer.error ?? F2Error("Writer stopped") }
+                          Thread.sleep(forTimeInterval:0.002)
+                      }
+                      guard adaptor.append(p,withPresentationTime:stamp) else { throw writer.error ?? F2Error("Append failed") }
+                  }
+                  let pipelineStart=ProcessInfo.processInfo.systemUptime
+                  while true {
+                      try checkGuard(start)
+                      if let d=direct {
+                          let limit=(ProcessInfo.processInfo.thermalState == .fair) ? 1 : 3
+                          while d.count>=limit {
+                              try autoreleasepool { let (p,t)=try d.finishFirst(adaptor);try appendReady(p,t) }
+                          }
+                      }
+                      let more: Bool = try autoreleasepool {
+                          guard let s = o.copyNextSampleBuffer() else { return false }
+                          let p = try checkedPixel(s,w,h)
+                          let stamp = CMSampleBufferGetPresentationTimeStamp(s)
+                          guard stamp.isNumeric else { throw F2Error("Invalid input PTS") }
+                          if first == nil { first = stamp }
+                          let rel = CMTimeSubtract(stamp,first!)
+                          guard !last.isValid || CMTimeCompare(rel,last) > 0 else { throw F2Error("Non-monotonic input PTS") }
+                          if let d=direct {
+                              try d.submit(p,adaptor,rel)
+                              // First-frame exact parity is required before any further submission.
+                              if d.submitted==1 { let (out,t)=try d.finishFirst(adaptor);try appendReady(out,t) }
+                              last=rel
+                              let duration=CMSampleBufferGetDuration(s)
+                              end=CMTimeAdd(rel,duration.isNumeric && CMTimeCompare(duration,.zero)>0 ? duration : CMTime(seconds:1/fps,preferredTimescale:60000))
+                              pts.append(CMTimeGetSeconds(rel));return true
+                          }
+                          while !wi.isReadyForMoreMediaData {
+                              try checkGuard(start)
+                              guard writer.status == .writing else { throw writer.error ?? F2Error("Writer stopped") }
+                              Thread.sleep(forTimeInterval:0.005)
+                          }
+                          let filtered: CVPixelBuffer
+                          if let gpu = gpuDetail {
+                              filtered = try gpu.apply(p,adaptor,mode,&changed,&peak)
+                              try checkGuard(start)
+                          } else {
+                              let detailStart = ProcessInfo.processInfo.systemUptime
+                              filtered = try detailBuffer(p,adaptor,mode,w,h,&changed,&peak)
+                              detailSeconds += ProcessInfo.processInfo.systemUptime-detailStart
+                              if let grader = grader {
+                                  let gradeStart = ProcessInfo.processInfo.systemUptime
+                                  try grader.apply(filtered)
+                                  gradeSeconds += ProcessInfo.processInfo.systemUptime-gradeStart
+                                  try checkGuard(start)
+                              }
+                          }
+                          guard adaptor.append(filtered,withPresentationTime:rel) else { throw writer.error ?? F2Error("Append failed") }
+                          last = rel
+                          let d = CMSampleBufferGetDuration(s)
+          VZ_SOURCE
+      - name: Write main.swift 2/3
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat >> "$out/source/main.swift" <<'VZ_SOURCE'
+                          end = CMTimeAdd(rel,d.isNumeric && CMTimeCompare(d,.zero)>0 ? d : CMTime(seconds:1/fps,preferredTimescale:60000))
+                          pts.append(CMTimeGetSeconds(rel))
+                          return true
+                      }
+                      if !more { break }
+                  }
+                  if let d=direct {
+                      while d.count>0 { try checkGuard(start);try autoreleasepool { let (p,t)=try d.finishFirst(adaptor);try appendReady(p,t) } }
+                  }
+                  report["pipeline_submit_drain_seconds"] = ProcessInfo.processInfo.systemUptime-pipelineStart
+                  guard r.status == .completed,!pts.isEmpty else { throw r.error ?? F2Error("Input incomplete or empty") }
+                  report["submitted_frames"] = pts.count
+                  if let d=direct {
+                      guard d.submitted==pts.count,d.completed==pts.count,d.verified==(backend==2 ? pts.count:1) else { throw F2Error("Direct FIFO/parity frame mismatch") }
+                      changed=d.changed;peak=d.peak
+                      report["detail_backend"] = mode==0 ? "BYPASS_DIRECT" : "METAL_IOSURFACE_FIXED_POINT_V1"
+                      report["grade_backend"] = cube==nil ? "BYPASS" : "METAL_IOSURFACE_TEXTURE"
+                      report["direct_processed_frames"] = d.completed
+                      report["direct_verified_frames"] = d.verified
+                      report["direct_parity_scope"] = backend==2 ? "ALL_REAL_FRAMES" : "FIRST_REAL_FRAME"
+                      report["direct_parity"] = "EXACT_Y_AND_UV_16BIT_WORDS_PREENCODE_VS_F2D_REFERENCE"
+                      report["direct_gpu_combined_seconds"] = d.gpuSeconds
+                      report["direct_submit_seconds"] = d.submitSeconds
+                      report["direct_wait_seconds"] = d.waitSeconds
+                      report["direct_parity_seconds"] = d.paritySeconds
+                      report["direct_fifo_peak"] = d.maxInFlight
+                      report["direct_fifo_limit"] = 3
+                      report["direct_fair_submissions"] = d.fairFrames
+                      report["direct_slot_payload_bytes"] = d.slotBytes
+                      report["direct_copy_scope"] = "NO_EXPLICIT_CPU_FRAME_PACK_UNPACK_ON_NON_VERIFICATION_FRAMES"
+                      report["direct_nonverification_frames"] = d.completed-d.verified
+                      report["direct_baseline_payload_copy_bytes_avoided"] = Int64(w)*Int64(h)*Int64(mode==0 && cube==nil ? 3:6)*Int64(d.completed-d.verified)
+                      report["grade_processed_frames"] = cube==nil ? 0 : d.completed
+                      report["detail_gpu_processed_frames"] = mode==0 ? 0:d.completed
+                      report["detail_grade_shared_buffer"] = false
+                      report["detail_grade_intermediate_surface_roundtrip"] = mode != 0 && cube != nil ? "GPU_PRIVATE_LUMA_TEXTURE_ONLY" : "NOT_APPLICABLE"
+                      report["detail_parity_scope"] = mode==0 ? "BYPASS" : (backend==2 ? "ALL_REFERENCE_FRAMES" : "FIRST_REFERENCE_FRAME")
+                      report["detail_cpu_gpu_verified_frames"] = gpuDetail?.verifiedFrames ?? 0
+                      report["direct_texture_runtime"] = "PASS_ON_VERIFIED_FRAMES"
+                  } else {
+                      report["detail_seconds"] = gpuDetail?.detailSeconds ?? detailSeconds
+                      report["detail_gpu_seconds"] = gpuDetail?.gpuSeconds ?? 0
+                      report["detail_gpu_processed_frames"] = gpuDetail?.processedFrames ?? 0
+                      report["detail_cpu_gpu_verified_frames"] = gpuDetail?.verifiedFrames ?? 0
+                      report["detail_cpu_gpu_parity_seconds"] = gpuDetail?.paritySeconds ?? 0
+                      report["gpu_copy_out_seconds"] = gpuDetail?.copyOutSeconds ?? 0
+                      if let gpu = gpuDetail {
+                          guard gpu.processedFrames == pts.count,gpu.verifiedFrames == (backend==2 ? pts.count : 1) else { throw F2Error("Detail GPU parity/frame count mismatch") }
+                          report["detail_cpu_gpu_parity"] = "EXACT_16BIT_WORDS_ON_VERIFIED_FRAMES"
+                          report["gpu_frame_buffers_bytes"] = w*h*5+gpu.groups*8
+                          // Frame-payload copies only; no claim about total DRAM traffic.
+                          report["f2c_intermediate_pack_unpack_bytes_removed"] = grader == nil ? 0 : Int64(w)*Int64(h)*6*Int64(pts.count)
+                          report["gpu_source_and_output_payload_copy_bytes"] = Int64(w)*Int64(h)*6*Int64(pts.count)
+                      }
+                      report["grade_seconds"] = gpuDetail?.gradeSeconds ?? gradeSeconds
+                      report["grade_gpu_seconds"] = grader?.gpuSeconds ?? 0
+                      report["grade_processed_frames"] = grader?.processedFrames ?? 0
+                      guard grader == nil || grader?.processedFrames == pts.count else { throw F2Error("Grade frame count mismatch") }
+                  }
+                  report["detail_changed_luma_samples"] = changed
+                  report["detail_max_delta_10bit_codes"] = peak
+                  report["detail_total_luma_samples"] = UInt64(w)*UInt64(h)*UInt64(pts.count)
+                  guard peak <= Int32([0,5,8,12,16][mode]),mode != 0 || changed == 0 else { throw F2Error("Detail bound violation") }
+                  writer.endSession(atSourceTime:end)
+                  wi.markAsFinished()
+                  let done = DispatchSemaphore(value:0)
+                  writer.finishWriting { done.signal() }
+                  guard done.wait(timeout:.now()+45) == .success,writer.status == .completed else { throw writer.error ?? F2Error("Writer finish failed or timed out") }
+                  report["read_encode_seconds"] = Date().timeIntervalSince(start)
+                  report["pipeline_encode_wall_seconds"] = ProcessInfo.processInfo.systemUptime-pipelineStart
+                  report["pipeline_encode_fps"] = Double(pts.count)/max(0.000001,ProcessInfo.processInfo.systemUptime-pipelineStart)
+                  let result = AVURLAsset(url:movie)
+                  guard let rt = result.tracks(withMediaType:.video).first else { throw F2Error("Missing output video") }
+                  let rm = try inspect(rt)
+                  report["output"] = rm
+                  guard isHLG10(rm),(rm["width"] as? Int) == w,(rm["height"] as? Int) == h,rt.preferredTransform == track.preferredTransform else { throw F2Error("Output format/transform verification failed") }
+                  let (vr,vo) = try readerFor(result,rt)
+                  liveReader = vr
+                  guard vr.startReading() else { throw vr.error ?? F2Error("Output verification reader failed") }
+                  var count = 0,maxError = 0.0
+                  var firstOut: CMTime?
+                  while true {
+                      try checkGuard(start)
+                      let more: Bool = try autoreleasepool {
+                          guard let s = vo.copyNextSampleBuffer() else { return false }
+                          _ = try checkedPixel(s,w,h)
+                          guard count < pts.count else { throw F2Error("Extra output frames") }
+                          let t = CMSampleBufferGetPresentationTimeStamp(s)
+                          if firstOut == nil { firstOut = t }
+                          let rel = CMTimeGetSeconds(CMTimeSubtract(t,firstOut!))
+                          guard rel.isFinite else { throw F2Error("Invalid output PTS") }
+                          maxError = max(maxError,abs(rel-pts[count]))
+                          count += 1
+                          return true
+                      }
+                      if !more { break }
+                  }
+                  report["decoded_frames"] = count
+                  report["max_relative_pts_error_seconds"] = maxError
+                  guard vr.status == .completed,count == pts.count,maxError <= 0.002 else { throw F2Error("Output frame/timestamp mismatch") }
+                  let outDur = CMTimeGetSeconds(result.duration)
+                  let attrs = try FileManager.default.attributesOfItem(atPath:movie.path)
+                  let bytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                  guard outDur.isFinite,outDur > 0,bytes > 0,abs(outDur-CMTimeGetSeconds(end)) <= 0.1 else { throw F2Error("Output duration or size invalid") }
+                  report["output_duration_seconds"] = outDur
+                  report["output_file_bytes"] = bytes
+                  report["output_container_mbps"] = Double(bytes)*8/1_000_000/outDur
+                  report["output_sha256"] = try sha256File(movie)
+                  report["status"] = "PASS_REAL_VIDEO_HLG_F2E_PREVIEW"
+                  passed = true
+              } catch {
+                  liveReader?.cancelReading()
+                  if liveWriter?.status == .writing { liveWriter?.cancelWriting() }
+                  try? FileManager.default.removeItem(at:movie)
+                  report["error"] = error.localizedDescription
+              }
+              report["thermal_end"] = ProcessInfo.processInfo.thermalState.rawValue
+              report["elapsed_seconds"] = Date().timeIntervalSince(start)
+              if passed,let frames=report["decoded_frames"] as? Int { report["total_verified_pipeline_fps"] = Double(frames)/max(0.000001,Date().timeIntervalSince(start)) }
+              do {
+                  let data = try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys])
+                  try data.write(to:reportURL,options:.atomic)
+              } catch { passed = false; try? FileManager.default.removeItem(at:movie) }
+              return (passed ? movie : nil,reportURL)
+          }
+          final class Controller: UIViewController,UIDocumentPickerDelegate {
+              let log = UITextView(), pick = UIButton(type:.system), run = UIButton(type:.system), share = UIButton(type:.system)
+              let rates = UISegmentedControl(items:["60","80","100","120"]), lengths = UISegmentedControl(items:["1 sec","5 sec","15 sec","50 sec"])
+              let detail = UISegmentedControl(items:["Off","Soft","Balanced","Strong","Ultra"])
+              let backend = UISegmentedControl(items:["GPU","CPU","Verify","Packed"])
+              let grade = UISegmentedControl(items:["Off","Identity","Vivid","Arkana","Import"])
+              let strength = UISegmentedControl(items:["25%","50%","75%","100%"])
+              let pickCube = UIButton(type:.system)
+              var importedCube: HDRCube?, importedSHA: String?
+              var input: URL?, outputs: [URL] = []
+              var choosingCube = false
+              override func viewDidLoad() {
+                  super.viewDidLoad(); view.backgroundColor = .systemBackground
+                  let title = UILabel(); title.text = "VagueZen Real · F2E"; title.font = .boldSystemFont(ofSize:26)
+                  let desc = UILabel(); desc.text = "Original HLG 10-bit · Direct IOSurface GPU\nVerify: all Y/UV words vs F2D; Packed: F2D path"; desc.numberOfLines = 0; desc.textColor = .secondaryLabel
+                  pick.setTitle("1. Import original video",for:.normal); run.setTitle("3. Run preview",for:.normal); share.setTitle("4. Share MOV + F2E_RESULT.json",for:.normal)
+                  pickCube.setTitle("2. Import HLG .cube (optional)",for:.normal)
+                  pickCube.addTarget(self,action:#selector(importCube),for:.touchUpInside)
+                  pick.addTarget(self,action:#selector(importVideo),for:.touchUpInside); run.addTarget(self,action:#selector(runVideo),for:.touchUpInside); share.addTarget(self,action:#selector(shareFiles),for:.touchUpInside)
+                  rates.selectedSegmentIndex = 3; lengths.selectedSegmentIndex = 0; detail.selectedSegmentIndex = 0; backend.selectedSegmentIndex = 0; grade.selectedSegmentIndex = 0; strength.selectedSegmentIndex = 3
+                  run.isEnabled = false; share.isEnabled = false; log.isEditable = false; log.font = .monospacedSystemFont(ofSize:12,weight:.regular)
+                  log.text = "Import an original HDR MOV from Files."
+                  let rateLabel = UILabel(); rateLabel.text = "Target bitrate (Mbps)"; rateLabel.font = .preferredFont(forTextStyle:.footnote)
+                  let lengthLabel = UILabel(); lengthLabel.text = "Preview duration"; lengthLabel.font = .preferredFont(forTextStyle:.footnote)
+                  let detailLabel = UILabel(); detailLabel.text = "Ultra Detail strength"; detailLabel.font = .preferredFont(forTextStyle:.footnote)
+                  let backendLabel = UILabel(); backendLabel.text = "Backend (GPU = direct, Packed = F2D)"; backendLabel.font = .preferredFont(forTextStyle:.footnote)
+                  let gradeLabel = UILabel(); gradeLabel.text = "HDR grade / LUT (HLG input and output)"; gradeLabel.font = .preferredFont(forTextStyle:.footnote)
+                  let strengthLabel = UILabel(); strengthLabel.text = "LUT strength"; strengthLabel.font = .preferredFont(forTextStyle:.footnote)
+                  let stack = UIStackView(arrangedSubviews:[title,desc,pick,rateLabel,rates,lengthLabel,lengths,detailLabel,detail,backendLabel,backend,gradeLabel,grade,strengthLabel,strength,pickCube,run,share,log]); stack.axis = .vertical; stack.spacing = 5; stack.translatesAutoresizingMaskIntoConstraints = false
+                  log.setContentCompressionResistancePriority(.defaultLow,for:.vertical)
+                  log.heightAnchor.constraint(greaterThanOrEqualToConstant:60).isActive = true
+                  view.addSubview(stack); let s = view.safeAreaLayoutGuide
+                  NSLayoutConstraint.activate([stack.topAnchor.constraint(equalTo:s.topAnchor,constant:20),stack.leadingAnchor.constraint(equalTo:s.leadingAnchor,constant:16),stack.trailingAnchor.constraint(equalTo:s.trailingAnchor,constant:-16),stack.bottomAnchor.constraint(equalTo:s.bottomAnchor,constant:-12),pick.heightAnchor.constraint(equalToConstant:44),run.heightAnchor.constraint(equalToConstant:44),share.heightAnchor.constraint(equalToConstant:44)])
+              }
+              @objc func importVideo() {
+                  choosingCube = false
+                  let p = UIDocumentPickerViewController(forOpeningContentTypes:[.movie,.mpeg4Movie,.quickTimeMovie],asCopy:true)
+                  p.delegate = self; p.allowsMultipleSelection = false; present(p,animated:true)
+              }
+              @objc func importCube() {
+                  let alert = UIAlertController(title:"HLG LUT required",message:"Use only a normalized BT.2020 HLG RGB input/output 3D .cube. SDR, PQ, log and display-transform LUTs are not automatically converted. File contents cannot prove its color space.",preferredStyle:.alert)
+                  alert.addAction(UIAlertAction(title:"Cancel",style:.cancel))
+                  alert.addAction(UIAlertAction(title:"Confirm HLG and choose",style:.default) { [weak self] _ in
+                      guard let self = self else { return }
+                      self.choosingCube = true
+                      let p = UIDocumentPickerViewController(forOpeningContentTypes:[UTType(filenameExtension:"cube") ?? .data],asCopy:true)
+                      p.delegate = self; p.allowsMultipleSelection = false; self.present(p,animated:true)
+                  })
+                  present(alert,animated:true)
+              }
+              func documentPicker(_ controller: UIDocumentPickerViewController,didPickDocumentsAt urls: [URL]) {
+                  guard let u = urls.first else { return }
+                  if choosingCube {
+                      choosingCube = false
+                      let access = u.startAccessingSecurityScopedResource(); defer { if access { u.stopAccessingSecurityScopedResource() } }
+                      do {
+                          guard u.pathExtension.lowercased() == "cube" else { throw LUTError("Choose a .cube file") }
+                          let attrs = try FileManager.default.attributesOfItem(atPath:u.path)
+                          guard let bytes = (attrs[.size] as? NSNumber)?.intValue, bytes > 0, bytes <= 20_000_000 else { throw LUTError("Cube file too large or empty") }
+                          let data = try Data(contentsOf:u)
+                          let candidate = try HDRCube.parse(data,name:u.lastPathComponent)
+                          importedCube = candidate
+                          importedSHA = SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
+                          grade.selectedSegmentIndex = 4
+                          log.text = "Imported HLG cube: "+candidate.name+" (\(candidate.size)^3). Color-space declaration supplied by user."
+                      } catch { log.text = "LUT import rejected: "+error.localizedDescription+". Previous LUT selection retained." }
+                      return
+                  }
+                  guard ["mov","mp4"].contains(u.pathExtension.lowercased()) else { log.text = "Only MOV/MP4 supported"; return }
+                  let access = u.startAccessingSecurityScopedResource(); defer { if access { u.stopAccessingSecurityScopedResource() } }
+                  do {
+                      let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+                      try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+                      let local = folder.appendingPathComponent("original."+u.pathExtension.lowercased())
+                      try FileManager.default.copyItem(at:u,to:local)
+                      if let old = input { try? FileManager.default.removeItem(at:old.deletingLastPathComponent()) }
+                      input = local; outputs = []; share.isEnabled = false; run.isEnabled = true
+                      log.text = "Imported: "+u.lastPathComponent+"\nKeep foreground and cool."
+                  } catch { log.text = "Import failed: "+error.localizedDescription }
+              }
+              @objc func runVideo() {
+                  guard let source = input else { return }
+                  let rate = [60,80,100,120][rates.selectedSegmentIndex], secs = [1,5,15,50][lengths.selectedSegmentIndex], mode = detail.selectedSegmentIndex
+                  let choice = grade.selectedSegmentIndex, amount = [25,50,75,100][strength.selectedSegmentIndex], selectedBackend = backend.selectedSegmentIndex
+                  let selected: HDRCube?, externalSHA: String?
+                  switch choice {
+                  case 0: selected = nil; externalSHA = nil
+                  case 1...3: selected = HDRCube.builtin(choice-1); externalSHA = nil
+                  case 4:
+                      guard let importedCube = importedCube else { log.text = "Import an HLG .cube first, or choose a built-in grade."; return }
+                      selected = importedCube; externalSHA = importedSHA
+                  default: return
+                  }
+                  let folder = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("F2E-"+UUID().uuidString,isDirectory:true)
+                  do { try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true) } catch { log.text = error.localizedDescription; return }
+                  pick.isEnabled = false; run.isEnabled = false; share.isEnabled = false; rates.isEnabled = false; lengths.isEnabled = false; detail.isEnabled = false; backend.isEnabled = false; grade.isEnabled = false; strength.isEnabled = false; pickCube.isEnabled = false; log.text = "Processing original HDR preview. Keep foreground."
+                  DispatchQueue.global(qos:.userInitiated).async {
+                      let (movie,report) = process(source,folder,rate,secs,mode,selected,amount,externalSHA,selectedBackend)
+                      DispatchQueue.main.async {
+                          self.outputs = [movie,Optional(report)].compactMap{$0}.filter{FileManager.default.fileExists(atPath:$0.path)}
+                          self.log.text = (try? String(contentsOf:report,encoding:.utf8)) ?? "Report write failed. No validated preview."
+          VZ_SOURCE
+      - name: Write main.swift 3/3
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat >> "$out/source/main.swift" <<'VZ_SOURCE'
+                          self.pick.isEnabled = true; self.run.isEnabled = true; self.share.isEnabled = !self.outputs.isEmpty; self.rates.isEnabled = true; self.lengths.isEnabled = true; self.detail.isEnabled = true; self.backend.isEnabled = true; self.grade.isEnabled = true; self.strength.isEnabled = true; self.pickCube.isEnabled = true
+                      }
+                  }
+              }
+              @objc func shareFiles() {
+                  guard !outputs.isEmpty else { return }
+                  let v = UIActivityViewController(activityItems:outputs,applicationActivities:nil); v.popoverPresentationController?.sourceView = share; v.popoverPresentationController?.sourceRect = share.bounds; present(v,animated:true)
+              }
+          }
+          @main final class AppDelegate: UIResponder,UIApplicationDelegate {
+              var window: UIWindow?
+              func application(_ application: UIApplication,didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey:Any]? = nil) -> Bool {
+                  window = UIWindow(frame:UIScreen.main.bounds); window?.rootViewController = Controller(); window?.makeKeyAndVisible(); return true
+              }
+          }
+          VZ_SOURCE
+      - name: Write detail_math.h 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/detail_math.h" <<'VZ_SOURCE'
+          // Shared integer core: Metal runtime source and host C++ parity tests.
+          #ifdef __METAL_VERSION__
+          #define VZ_PTR device const ushort *
+          #define VZ_U16 ushort
+          #else
+          #include <stdint.h>
+          #define VZ_PTR const uint16_t *
+          #define VZ_U16 uint16_t
+          #endif
+          inline int vz_lo(int a,int b){return a<b?a:b;}
+          inline int vz_hi(int a,int b){return a>b?a:b;}
+          inline int vz_clamp(int a,int l,int r){return vz_hi(l,vz_lo(a,r));}
+          inline VZ_U16 vz_pixel(VZ_PTR src,int w,int h,int x,int y,int mode){
+              int i=y*w+x;
+              VZ_U16 original=src[i];
+              if(mode==0 || x<2 || y<2 || x>=w-2 || y>=h-2) return original;
+              int c=original>>6;
+              if(c<64||c>940)return original;
+              int a=src[i-1]>>6,b=src[i+1]>>6,t=src[i-w]>>6,z=src[i+w]>>6;
+              int mn=vz_lo(c,vz_lo(vz_lo(a,b),vz_lo(t,z))),mx=vz_hi(c,vz_hi(vz_hi(a,b),vz_hi(t,z)));
+              int f=c-(a+b+t+z+2)/4;
+              int m=c-((src[i-2]>>6)+(src[i+2]>>6)+(src[i-2*w]>>6)+(src[i+2*w]>>6)+2)/4;
+              int gate=vz_clamp((mx-mn-6)*16,0,256);
+              int tone=vz_lo(vz_clamp((c-64)*4,0,256),vz_clamp((940-c)*4,0,256));
+              const int fine[5]={0,70,110,155,200},mid[5]={0,25,45,65,85},limit[5]={0,5,8,12,16};
+              int delta=(f*fine[mode]+m*mid[mode])/256;
+              delta=(delta*gate)/256;delta=(delta*tone)/256;
+              delta=vz_clamp(delta,-limit[mode],limit[mode]);
+              int q=vz_clamp(c+delta,vz_hi(64,mn),vz_lo(940,mx));
+              return q==c?original:VZ_U16(q<<6);
+          }
+          #undef VZ_PTR
+          #undef VZ_U16
+          VZ_SOURCE
+      - name: Write detail.metal 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/detail.metal" <<'VZ_SOURCE'
+          // App prepends detail_math.h after metal_stdlib. One thread handles four pixels.
+          kernel void vz_detail_gpu(device const ushort *src [[buffer(0)]],device ushort *dst [[buffer(1)]],device uint2 *stats [[buffer(2)]],constant uint4 &cfg [[buffer(3)]],uint tid [[thread_index_in_threadgroup]],uint3 group [[threadgroup_position_in_grid]]) {
+              threadgroup uint counts[128];
+              threadgroup uint peaks[128];
+              uint first=(group.x*128+tid)*4, n=cfg.x*cfg.y, count=0,peak=0;
+              for(uint k=0;k<4;k++){
+                  uint i=first+k;
+                  if(i<n){
+                      ushort v=vz_pixel(src,int(cfg.x),int(cfg.y),int(i%cfg.x),int(i/cfg.x),int(cfg.z));
+                      dst[i]=v;
+                      uint delta=uint(abs(int(v>>6)-int(src[i]>>6)));
+                      count+=uint(delta!=0);peak=max(peak,delta);
+                  }
+              }
+              counts[tid]=count;peaks[tid]=peak;
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              for(uint s=64;s>0;s>>=1){
+                  if(tid<s){counts[tid]+=counts[tid+s];peaks[tid]=max(peaks[tid],peaks[tid+s]);}
+                  threadgroup_barrier(mem_flags::mem_threadgroup);
+              }
+              if(tid==0)stats[group.x]=uint2(counts[0],peaks[0]);
+          }
+          VZ_SOURCE
+      - name: Write DetailTests.cpp 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/DetailTests.cpp" <<'VZ_SOURCE'
+          #include <vector>
+          #include <random>
+          #include <cassert>
+          #include <iostream>
+          #include <algorithm>
+          #include "detail_math.h"
+          extern "C" {
+          #include "detail.h"
+          }
+          int main(){
+           std::mt19937 rng(0xF2D); unsigned tests=0; uint64_t pixels=0;
+           for(auto dims:std::vector<std::pair<int,int>>{{1,1},{2,2},{4,6},{5,5},{7,9},{64,34},{127,65},{1920,1080},{3840,2160}}){
+            int w=dims.first,h=dims.second;
+            for(int pattern=0;pattern<5;pattern++){
+             std::vector<uint16_t> src(w*h),ref(w*h),gpu(w*h);
+             for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+              int c=pattern==0?int(rng()%1024):pattern==1?512:pattern==2?(x%2?300:700):pattern==3?64+(x+y)%877:std::clamp(500+int(rng()%25)-12,0,1023);
+              src[y*w+x]=(c<<6)|(rng()%64);
+             }
+             for(int mode=0;mode<5;mode++){
+              uint64_t changed=0,cnt=0;int32_t peak=0,mx=0;
+              assert(vz_detail(src.data(),w*2,ref.data(),w*2,w,h,mode,&changed,&peak)==0);
+              for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+               int i=y*w+x;gpu[i]=vz_pixel(src.data(),w,h,x,y,mode);
+               int delta=std::abs(int(gpu[i]>>6)-int(src[i]>>6));cnt+=(delta!=0);mx=std::max(mx,delta);
+              }
+              assert(ref==gpu && cnt==changed && mx==peak);tests++;pixels+=uint64_t(w)*h;
+             }
+            }
+           }
+           std::cout<<"PASS "<<tests<<" host integer-core parity cases; "<<pixels<<" pixel comparisons; GPU dispatch NOT tested on host\n";
+          }
+          VZ_SOURCE
+      - name: Write MetalDetail.swift 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/MetalDetail.swift" <<'VZ_SOURCE'
+          import Foundation
+          import Metal
+          import AVFoundation
+          import CoreVideo
+          import Darwin
+          
+          final class MetalDetail {
+              let device: MTLDevice, queue: MTLCommandQueue, pipeline: MTLComputePipelineState
+              let sourceY: MTLBuffer, packed: MTLBuffer, stats: MTLBuffer
+              let width: Int, height: Int, groups: Int
+              let grader: MetalGrade?
+              let verifyAll: Bool
+              private(set) var processedFrames = 0, verifiedFrames = 0, selfTestCases = 0
+              private(set) var gpuSeconds = 0.0, detailSeconds = 0.0, gradeSeconds = 0.0, copyOutSeconds = 0.0, paritySeconds = 0.0
+              init(width: Int,height: Int,grader: MetalGrade?,verifyAll: Bool) throws {
+                  guard let d = grader?.device ?? MTLCreateSystemDefaultDevice(), let q = grader?.queue ?? d.makeCommandQueue() else { throw F2Error("Metal detail unavailable; no silent fallback") }
+                  let math = try String(contentsOf:Bundle.main.bundleURL.appendingPathComponent("detail_math.h"),encoding:.utf8)
+                  let kernel = try String(contentsOf:Bundle.main.bundleURL.appendingPathComponent("detail.metal"),encoding:.utf8)
+                  let options=MTLCompileOptions(); options.fastMathEnabled=false
+                  let lib=try d.makeLibrary(source:"#include <metal_stdlib>\nusing namespace metal;\n"+math+"\n"+kernel,options:options)
+                  guard let fn=lib.makeFunction(name:"vz_detail_gpu") else { throw F2Error("Detail GPU function missing") }
+                  let pipe=try d.makeComputePipelineState(function:fn)
+                  let n=width*height, g=(n+511)/512
+                  guard pipe.maxTotalThreadsPerThreadgroup>=128,
+                      let src=d.makeBuffer(length:n*2,options:.storageModeShared),
+                      let dst=grader?.frameBuffer ?? d.makeBuffer(length:n*3,options:.storageModeShared),
+                      let st=d.makeBuffer(length:g*8,options:.storageModeShared) else { throw F2Error("Detail GPU buffer allocation failed") }
+                  self.device=d;self.queue=q;self.pipeline=pipe;self.sourceY=src;self.packed=dst;self.stats=st
+                  self.width=width;self.height=height;self.groups=g;self.grader=grader;self.verifyAll=verifyAll
+                  try selfTest()
+              }
+              func dispatch(_ src:MTLBuffer,_ dst:MTLBuffer,_ stat:MTLBuffer,_ w:Int,_ h:Int,_ mode:Int) throws -> (UInt64,Int32,Double) {
+                  let g=(w*h+511)/512
+                  guard let cmd=queue.makeCommandBuffer(),let enc=cmd.makeComputeCommandEncoder() else { throw F2Error("Detail GPU command allocation failed") }
+                  var config=SIMD4<UInt32>(UInt32(w),UInt32(h),UInt32(mode),0)
+                  enc.setComputePipelineState(pipeline);enc.setBuffer(src,offset:0,index:0);enc.setBuffer(dst,offset:0,index:1);enc.setBuffer(stat,offset:0,index:2)
+                  enc.setBytes(&config,length:MemoryLayout<SIMD4<UInt32>>.stride,index:3)
+                  enc.dispatchThreadgroups(MTLSize(width:g,height:1,depth:1),threadsPerThreadgroup:MTLSize(width:128,height:1,depth:1))
+                  enc.endEncoding();cmd.commit();cmd.waitUntilCompleted()
+                  guard cmd.status == .completed else { throw cmd.error ?? F2Error("Detail GPU command failed") }
+                  let values=stat.contents().assumingMemoryBound(to:SIMD2<UInt32>.self)
+                  var changed:UInt64=0,peak:UInt32=0
+                  for i in 0..<g { changed += UInt64(values[i].x);peak=max(peak,values[i].y) }
+                  guard changed<=UInt64(w*h),peak<=16 else { throw F2Error("GPU reduction invalid") }
+                  let t=cmd.gpuEndTime-cmd.gpuStartTime
+                  return (changed,Int32(peak),t.isFinite && t>0 ? t : 0)
+              }
+              func compare(_ src:MTLBuffer,_ dst:MTLBuffer,_ w:Int,_ h:Int,_ mode:Int,_ count:UInt64,_ peak:Int32) throws {
+                  var ref=[UInt16](repeating:0,count:w*h),expectedCount:UInt64=0,expectedPeak:Int32=0
+                  let rc=ref.withUnsafeMutableBufferPointer { p in
+                      vz_detail(src.contents().assumingMemoryBound(to:UInt16.self),w*2,p.baseAddress!,w*2,Int32(w),Int32(h),Int32(mode),&expectedCount,&expectedPeak)
+                  }
+                  guard rc==0,expectedCount==count,expectedPeak==peak else { throw F2Error("CPU/GPU detail count or bound mismatch") }
+                  let actual=dst.contents().assumingMemoryBound(to:UInt16.self)
+                  let equal=ref.withUnsafeBufferPointer { p in memcmp(p.baseAddress!,actual,w*h*2)==0 }
+                  guard equal else { throw F2Error("CPU/GPU detail pixel mismatch; output withheld") }
+              }
+              func selfTest() throws {
+                  // Full 16-bit word comparison includes preserved low bits, excursions, borders and partial groups.
+                  var seed:UInt32=0xF2D
+                  for (w,h) in [(2,2),(4,6),(5,5),(17,31),(64,34),(130,66)] {
+                      let n=w*h,g=(n+511)/512
+                      guard let s=device.makeBuffer(length:n*2,options:.storageModeShared),let d=device.makeBuffer(length:n*2,options:.storageModeShared),let st=device.makeBuffer(length:g*8,options:.storageModeShared) else { throw F2Error("GPU parity self-test allocation failed") }
+                      let p=s.contents().assumingMemoryBound(to:UInt16.self)
+                      for pattern in 0..<4 {
+                          for i in 0..<n {
+                              seed=1664525 &* seed &+ 1013904223
+                              let c:Int
+                              switch pattern { case 0:c=Int((seed>>8)&1023);case 1:c=512;case 2:c=(i%w)%2==0 ? 300:700;default:c=64+(i%877) }
+                              p[i]=UInt16(c<<6)|UInt16(seed&63)
+                          }
+                          for mode in 0..<5 {
+                              let (count,peak,_)=try dispatch(s,d,st,w,h,mode)
+                              try compare(s,d,w,h,mode,count,peak);selfTestCases+=1
+                          }
+                      }
+                  }
+              }
+              func apply(_ src:CVPixelBuffer,_ adaptor:AVAssetWriterInputPixelBufferAdaptor,_ mode:Int,_ changed:inout UInt64,_ peak:inout Int32) throws -> CVPixelBuffer {
+                  let begin=ProcessInfo.processInfo.systemUptime
+                  let w=width,h=height,row=w*2
+                  guard let pool=adaptor.pixelBufferPool else { throw F2Error("Missing writer pool") }
+                  var target:CVPixelBuffer?
+                  guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault,pool,&target)==kCVReturnSuccess,let dst=target else { throw F2Error("Writer surface allocation failed") }
+                  for p in [src,dst] {
+                      guard CVPixelBufferGetPixelFormatType(p)==pixelType,CVPixelBufferGetPlaneCount(p)==2,CVPixelBufferGetWidth(p)==w,CVPixelBufferGetHeight(p)==h,
+                            CVPixelBufferGetWidthOfPlane(p,0)==w,CVPixelBufferGetHeightOfPlane(p,0)==h,CVPixelBufferGetWidthOfPlane(p,1)==w/2,CVPixelBufferGetHeightOfPlane(p,1)==h/2,
+                            CVPixelBufferGetBytesPerRowOfPlane(p,0)>=row,CVPixelBufferGetBytesPerRowOfPlane(p,1)>=row else { throw F2Error("GPU detail invalid planes") }
+                  }
+                  do {
+                      guard CVPixelBufferLockBaseAddress(src,.readOnly)==kCVReturnSuccess else { throw F2Error("GPU source lock failed") }
+                      defer { CVPixelBufferUnlockBaseAddress(src,.readOnly) }
+                      guard let y=CVPixelBufferGetBaseAddressOfPlane(src,0),let uv=CVPixelBufferGetBaseAddressOfPlane(src,1) else { throw F2Error("GPU source planes missing") }
+                      let sy=CVPixelBufferGetBytesPerRowOfPlane(src,0),sc=CVPixelBufferGetBytesPerRowOfPlane(src,1)
+                      for r in 0..<h { memcpy(sourceY.contents().advanced(by:r*row),y.advanced(by:r*sy),row) }
+                      for r in 0..<(h/2) { memcpy(packed.contents().advanced(by:(h+r)*row),uv.advanced(by:r*sc),row) }
+                  }
+                  let (count,delta,t)=try dispatch(sourceY,packed,stats,w,h,mode)
+                  guard delta<=Int32([0,5,8,12,16][mode]) else { throw F2Error("GPU detail bound exceeded") }
+                  gpuSeconds+=t;changed+=count;peak=max(peak,delta)
+                  // Always compare the first real frame. Verify mode checks every frame before grading.
+                  if processedFrames==0 || verifyAll {
+                      let t0=ProcessInfo.processInfo.systemUptime
+                      try compare(sourceY,packed,w,h,mode,count,delta)
+                      paritySeconds+=ProcessInfo.processInfo.systemUptime-t0;verifiedFrames+=1
+                  }
+                  detailSeconds+=ProcessInfo.processInfo.systemUptime-begin
+                  if let grader=grader {
+                      let t0=ProcessInfo.processInfo.systemUptime
+                      try grader.applyPacked(packed)
+                      gradeSeconds+=ProcessInfo.processInfo.systemUptime-t0
+                  }
+                  let copyStart=ProcessInfo.processInfo.systemUptime
+                  do {
+                      guard CVPixelBufferLockBaseAddress(dst,[])==kCVReturnSuccess else { throw F2Error("GPU output lock failed") }
+                      defer { CVPixelBufferUnlockBaseAddress(dst,[]) }
+                      guard let y=CVPixelBufferGetBaseAddressOfPlane(dst,0),let uv=CVPixelBufferGetBaseAddressOfPlane(dst,1) else { throw F2Error("GPU output planes missing") }
+                      let dy=CVPixelBufferGetBytesPerRowOfPlane(dst,0),dc=CVPixelBufferGetBytesPerRowOfPlane(dst,1)
+                      for r in 0..<h { memcpy(y.advanced(by:r*dy),packed.contents().advanced(by:r*row),row) }
+                      for r in 0..<(h/2) { memcpy(uv.advanced(by:r*dc),packed.contents().advanced(by:(h+r)*row),row) }
+                  }
+                  CVBufferRemoveAllAttachments(dst)
+                  CVBufferSetAttachment(dst,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020,.shouldPropagate)
+                  CVBufferSetAttachment(dst,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_2100_HLG,.shouldPropagate)
+                  CVBufferSetAttachment(dst,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020,.shouldPropagate)
+                  copyOutSeconds+=ProcessInfo.processInfo.systemUptime-copyStart;processedFrames+=1
+                  return dst
+              }
+          }
+          VZ_SOURCE
+      - name: Write MetalSurface.swift 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/MetalSurface.swift" <<'VZ_SOURCE'
+          import Foundation
+          import AVFoundation
+          import CoreVideo
+          import IOSurface
+          import Metal
+          import Darwin
+          
+          // Direct IOSurface path. Retain all CVMetalTexture and pixel-buffer objects until GPU completion.
+          // A bounded FIFO permits GPU work to overlap the next decode and previous writer append.
+          final class MetalSurface {
+              final class Slot {
+                  let scratch: MTLTexture?
+                  let stats: MTLBuffer
+                  init(_ scratch: MTLTexture?, _ stats: MTLBuffer) { self.scratch=scratch; self.stats=stats }
+              }
+              final class Job {
+                  let source: CVPixelBuffer, target: CVPixelBuffer
+                  let refs: [CVMetalTexture]
+                  let command: MTLCommandBuffer
+                  let slot: Slot
+                  let pts: CMTime
+                  let verify: Bool
+                  init(_ source:CVPixelBuffer,_ target:CVPixelBuffer,_ refs:[CVMetalTexture],_ command:MTLCommandBuffer,_ slot:Slot,_ pts:CMTime,_ verify:Bool) {
+                      self.source=source;self.target=target;self.refs=refs;self.command=command;self.slot=slot;self.pts=pts;self.verify=verify
+                  }
+              }
+              let device: MTLDevice, queue: MTLCommandQueue, cache: CVMetalTextureCache
+              let detailPipe: MTLComputePipelineState, gradePipe: MTLComputePipelineState
+              let lut: MTLBuffer
+              let width:Int,height:Int,mode:Int,strength:Int,cubeSize:Int,groups:Int
+              let verifyAll:Bool
+              let reference:MetalDetail?, grader:MetalGrade?
+              private var free:[Slot]=[], pending:[Job]=[]
+              private(set) var submitted=0, completed=0, verified=0, maxInFlight=0, fairFrames=0
+              private(set) var changed:UInt64=0, peak:Int32=0
+              private(set) var gpuSeconds=0.0, submitSeconds=0.0, waitSeconds=0.0, paritySeconds=0.0
+              var count:Int { pending.count }
+              var slotBytes:Int { 3*(groups*8+(mode==0 ? 0 : width*height*2)) }
+              init(width:Int,height:Int,mode:Int,cube:HDRCube?,strength:Int,verifyAll:Bool,reference:MetalDetail?,grader:MetalGrade?) throws {
+                  guard let d=reference?.device ?? grader?.device ?? MTLCreateSystemDefaultDevice(),let q=d.makeCommandQueue() else { throw F2Error("Direct Metal unavailable") }
+                  var c:CVMetalTextureCache?
+                  let rc=CVMetalTextureCacheCreate(kCFAllocatorDefault,nil,d,nil,&c)
+                  guard rc==kCVReturnSuccess,let cache=c else { throw F2Error("CVMetalTextureCache creation failed: \(rc)") }
+                  let shader=try String(contentsOf:Bundle.main.bundleURL.appendingPathComponent("surface.metal"),encoding:.utf8)
+                  let opts=MTLCompileOptions();opts.fastMathEnabled=false
+                  let lib=try d.makeLibrary(source:shader,options:opts)
+                  guard let df=lib.makeFunction(name:"vz_surface_detail"),let gf=lib.makeFunction(name:"vz_surface_grade") else { throw F2Error("Direct Metal kernel missing") }
+                  let dp=try d.makeComputePipelineState(function:df),gp=try d.makeComputePipelineState(function:gf)
+                  guard dp.maxTotalThreadsPerThreadgroup>=128 else { throw F2Error("Direct reduction unavailable") }
+                  self.device=d;self.queue=q;self.cache=cache;self.detailPipe=dp;self.gradePipe=gp
+                  self.width=width;self.height=height;self.mode=mode;self.strength=cube == nil ? 0:strength;self.cubeSize=cube?.size ?? 2
+                  self.groups=(width*height+511)/512;self.verifyAll=verifyAll;self.reference=reference;self.grader=grader
+                  self.lut=try MetalGrade.makeLUT(d,cube ?? HDRCube.builtin(0))
+                  for _ in 0..<3 {
+                      guard let stat=d.makeBuffer(length:groups*8,options:.storageModeShared) else { throw F2Error("Direct stats allocation failed") }
+                      var scratch:MTLTexture?
+                      if mode != 0 {
+                          let desc=MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.r16Unorm,width:width,height:height,mipmapped:false)
+                          desc.storageMode = .private;desc.usage=[.shaderRead,.shaderWrite]
+                          guard let t=d.makeTexture(descriptor:desc) else { throw F2Error("Direct scratch allocation failed") };scratch=t
+                      }
+                      free.append(Slot(scratch,stat))
+                  }
+              }
+              func texture(_ p:CVPixelBuffer,_ plane:Int,_ write:Bool) throws -> (CVMetalTexture,MTLTexture) {
+                  guard CVPixelBufferGetIOSurface(p) != nil,CVPixelBufferGetPixelFormatType(p)==pixelType,CVPixelBufferGetPlaneCount(p)==2,
+                        CVPixelBufferGetWidthOfPlane(p,plane)==(plane==0 ? width:width/2),CVPixelBufferGetHeightOfPlane(p,plane)==(plane==0 ? height:height/2) else { throw F2Error("HOLD_DIRECT_SURFACE: invalid IOSurface/plane layout; choose Packed explicitly") }
+                  var ref:CVMetalTexture?
+                  let usage:MTLTextureUsage=write ? .shaderWrite:.shaderRead
+                  let attrs=[kCVMetalTextureUsage as String:usage.rawValue] as CFDictionary
+                  let rc=CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,cache,p,attrs,plane==0 ? .r16Unorm:.rg16Unorm,plane==0 ? width:width/2,plane==0 ? height:height/2,plane,&ref)
+                  guard rc==kCVReturnSuccess,let v=ref,let t=CVMetalTextureGetTexture(v),t.usage.contains(usage) else { throw F2Error("HOLD_DIRECT_MAPPING: plane \(plane), code \(rc); choose Packed explicitly") }
+                  return (v,t)
+              }
+              func submit(_ source:CVPixelBuffer,_ adaptor:AVAssetWriterInputPixelBufferAdaptor,_ pts:CMTime) throws {
+                  let t0=ProcessInfo.processInfo.systemUptime
+                  guard let slot=free.popLast(),let pool=adaptor.pixelBufferPool else { throw F2Error("Direct FIFO capacity/pool violation") }
+                  var target:CVPixelBuffer?
+                  // AVAssetWriter retains its own surfaces; hard cap fails closed instead of growing without limit.
+                  let aux=[kCVPixelBufferPoolAllocationThresholdKey as String:24] as CFDictionary
+                  let rc=CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault,pool,aux,&target)
+                  guard rc==kCVReturnSuccess,let dst=target else { throw F2Error("HOLD_DIRECT_POOL: \(rc); output withheld") }
+                  let (syRef,sy)=try texture(source,0,false), (scRef,sc)=try texture(source,1,false)
+                  let (dyRef,dy)=try texture(dst,0,true), (dcRef,dc)=try texture(dst,1,true)
+                  guard let cmd=queue.makeCommandBuffer() else { throw F2Error("Direct command allocation failed") }
+                  if let scratch=slot.scratch {
+                      guard let enc=cmd.makeComputeCommandEncoder() else { throw F2Error("Direct detail encoder failed") }
+                      var cfg=SIMD4<UInt32>(UInt32(width),UInt32(height),UInt32(mode),0)
+                      enc.setComputePipelineState(detailPipe);enc.setTexture(sy,index:0);enc.setTexture(scratch,index:1);enc.setBuffer(slot.stats,offset:0,index:0)
+                      enc.setBytes(&cfg,length:MemoryLayout<SIMD4<UInt32>>.stride,index:1)
+                      enc.dispatchThreadgroups(MTLSize(width:groups,height:1,depth:1),threadsPerThreadgroup:MTLSize(width:128,height:1,depth:1));enc.endEncoding()
+                  }
+                  guard let enc=cmd.makeComputeCommandEncoder() else { throw F2Error("Direct grade encoder failed") }
+                  var cfg=SIMD4<UInt32>(UInt32(width),UInt32(height),UInt32(cubeSize),UInt32(strength))
+                  enc.setComputePipelineState(gradePipe);enc.setTexture(slot.scratch ?? sy,index:0);enc.setTexture(sc,index:1);enc.setTexture(dy,index:2);enc.setTexture(dc,index:3);enc.setBuffer(lut,offset:0,index:0)
+                  enc.setBytes(&cfg,length:MemoryLayout<SIMD4<UInt32>>.stride,index:1)
+                  let x=max(1,min(gradePipe.threadExecutionWidth,gradePipe.maxTotalThreadsPerThreadgroup)),y=max(1,min(8,gradePipe.maxTotalThreadsPerThreadgroup/x))
+                  enc.dispatchThreads(MTLSize(width:width/2,height:height/2,depth:1),threadsPerThreadgroup:MTLSize(width:x,height:y,depth:1));enc.endEncoding()
+                  CVBufferRemoveAllAttachments(dst)
+                  CVBufferSetAttachment(dst,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020,.shouldPropagate)
+                  CVBufferSetAttachment(dst,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_2100_HLG,.shouldPropagate)
+                  CVBufferSetAttachment(dst,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020,.shouldPropagate)
+                  let job=Job(source,dst,[syRef,scRef,dyRef,dcRef],cmd,slot,pts,submitted==0 || verifyAll)
+                  pending.append(job);submitted+=1;maxInFlight=max(maxInFlight,pending.count)
+                  if ProcessInfo.processInfo.thermalState == .fair { fairFrames+=1 }
+                  cmd.commit();submitSeconds+=ProcessInfo.processInfo.systemUptime-t0
+              }
+              func sameWords(_ a:CVPixelBuffer,_ b:CVPixelBuffer) throws {
+                  guard CVPixelBufferLockBaseAddress(a,.readOnly)==kCVReturnSuccess else { throw F2Error("Direct parity lock A") }
+                  defer { CVPixelBufferUnlockBaseAddress(a,.readOnly) }
+                  guard CVPixelBufferLockBaseAddress(b,.readOnly)==kCVReturnSuccess else { throw F2Error("Direct parity lock B") }
+                  defer { CVPixelBufferUnlockBaseAddress(b,.readOnly) }
+                  for plane in 0..<2 {
+                      guard let ap=CVPixelBufferGetBaseAddressOfPlane(a,plane),let bp=CVPixelBufferGetBaseAddressOfPlane(b,plane) else { throw F2Error("Direct parity missing plane") }
+                      let ar=CVPixelBufferGetBytesPerRowOfPlane(a,plane),br=CVPixelBufferGetBytesPerRowOfPlane(b,plane)
+                      guard ar>=width*2,br>=width*2 else { throw F2Error("Direct parity stride") }
+                      for r in 0..<(plane==0 ? height:height/2) {
+                          guard memcmp(ap.advanced(by:r*ar),bp.advanced(by:r*br),width*2)==0 else { throw F2Error("HOLD_DIRECT_PARITY: frame \(completed), plane \(plane), row \(r); output withheld") }
+                      }
+                  }
+              }
+              func finishFirst(_ adaptor:AVAssetWriterInputPixelBufferAdaptor) throws -> (CVPixelBuffer,CMTime) {
+                  guard let job=pending.first else { throw F2Error("Direct FIFO empty") }
+                  let t0=ProcessInfo.processInfo.systemUptime
+                  job.command.waitUntilCompleted();waitSeconds+=ProcessInfo.processInfo.systemUptime-t0
+                  guard job.command.status == .completed else { throw job.command.error ?? F2Error("Direct GPU command failed") }
+                  let t=job.command.gpuEndTime-job.command.gpuStartTime
+                  if t.isFinite && t>0 { gpuSeconds+=t }
+                  var c:UInt64=0,p:Int32=0
+                  if mode != 0 {
+                      let vals=job.slot.stats.contents().assumingMemoryBound(to:SIMD2<UInt32>.self)
+                      for i in 0..<groups {
+                          guard vals[i].x<=512,vals[i].y<=UInt32([0,5,8,12,16][mode]) else { throw F2Error("Direct GPU stats bounds") }
+                          c+=UInt64(vals[i].x);p=max(p,Int32(vals[i].y))
+                      }
+                      guard c<=UInt64(width*height) else { throw F2Error("Direct GPU stats invalid") }
+                  }
+                  if job.verify {
+                      let t0=ProcessInfo.processInfo.systemUptime
+                      var rc:UInt64=0,rp:Int32=0
+                      let ref:CVPixelBuffer
+                      if let reference=reference { ref=try reference.apply(job.source,adaptor,mode,&rc,&rp) }
+                      else {
+                          ref=try detailBuffer(job.source,adaptor,mode,width,height,&rc,&rp)
+                          if let grader=grader { try grader.apply(ref) }
+                      }
+                      guard c==rc,p==rp else { throw F2Error("HOLD_DIRECT_PARITY: detail statistics differ") }
+                      try sameWords(job.target,ref)
+                      verified+=1;paritySeconds+=ProcessInfo.processInfo.systemUptime-t0
+                  }
+                  changed+=c;peak=max(peak,p);completed+=1
+                  pending.removeFirst();free.append(job.slot)
+                  return (job.target,job.pts)
+              }
+              // Called on every exit, including failed verification, before retained CVMetalTexture objects are released.
+              func waitAll() { for j in pending { j.command.waitUntilCompleted() };pending.removeAll();CVMetalTextureCacheFlush(cache,0) }
+              deinit { waitAll() }
+          }
+          VZ_SOURCE
+      - name: Write surface.metal 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/surface.metal" <<'VZ_SOURCE'
+          #include <metal_stdlib>
+          using namespace metal;
+          inline ushort vz_word(float x){return ushort(round(clamp(x,0.0f,1.0f)*65535.0f));}
+          inline int vz_lo(int a,int b){return a<b?a:b;}
+          inline int vz_hi(int a,int b){return a>b?a:b;}
+          inline int vz_clamp(int a,int l,int r){return vz_hi(l,vz_lo(a,r));}
+          inline ushort vz_surface_pixel(texture2d<float,access::read> src,int w,int h,int x,int y,int mode){
+              ushort original=vz_word(src.read(uint2(x,y)).r);
+              if(mode==0 || x<2 || y<2 || x>=w-2 || y>=h-2) return original;
+              int c=original>>6;
+              if(c<64||c>940)return original;
+              int a=vz_word(src.read(uint2(x-1,y)).r)>>6,b=vz_word(src.read(uint2(x+1,y)).r)>>6,t=vz_word(src.read(uint2(x,y-1)).r)>>6,z=vz_word(src.read(uint2(x,y+1)).r)>>6;
+              int mn=vz_lo(c,vz_lo(vz_lo(a,b),vz_lo(t,z))),mx=vz_hi(c,vz_hi(vz_hi(a,b),vz_hi(t,z)));
+              int f=c-(a+b+t+z+2)/4;
+              int m=c-((vz_word(src.read(uint2(x-2,y)).r)>>6)+(vz_word(src.read(uint2(x+2,y)).r)>>6)+(vz_word(src.read(uint2(x,y-2)).r)>>6)+(vz_word(src.read(uint2(x,y+2)).r)>>6)+2)/4;
+              int gate=vz_clamp((mx-mn-6)*16,0,256);
+              int tone=vz_lo(vz_clamp((c-64)*4,0,256),vz_clamp((940-c)*4,0,256));
+              const int fine[5]={0,70,110,155,200},mid[5]={0,25,45,65,85},limit[5]={0,5,8,12,16};
+              int delta=(f*fine[mode]+m*mid[mode])/256;
+              delta=(delta*gate)/256;delta=(delta*tone)/256;
+              delta=vz_clamp(delta,-limit[mode],limit[mode]);
+              int q=vz_clamp(c+delta,vz_hi(64,mn),vz_lo(940,mx));
+              return q==c?original:ushort(q<<6);
+          }
+          
+          // App prepends detail_math.h after metal_stdlib. One thread handles four pixels.
+          kernel void vz_surface_detail(texture2d<float,access::read> src [[texture(0)]],texture2d<float,access::write> dst [[texture(1)]],device uint2 *stats [[buffer(0)]],constant uint4 &cfg [[buffer(1)]],uint tid [[thread_index_in_threadgroup]],uint3 group [[threadgroup_position_in_grid]]) {
+              threadgroup uint counts[128];
+              threadgroup uint peaks[128];
+              uint first=(group.x*128+tid)*4, n=cfg.x*cfg.y, count=0,peak=0;
+              for(uint k=0;k<4;k++){
+                  uint i=first+k;
+                  if(i<n){
+                      ushort v=vz_surface_pixel(src,int(cfg.x),int(cfg.y),int(i%cfg.x),int(i/cfg.x),int(cfg.z));
+                      dst.write(float4(float(v)/65535.0f,0,0,1),uint2(i%cfg.x,i/cfg.x));
+                      uint delta=uint(abs(int(v>>6)-int(vz_word(src.read(uint2(i%cfg.x,i/cfg.x)).r)>>6)));
+                      count+=uint(delta!=0);peak=max(peak,delta);
+                  }
+              }
+              counts[tid]=count;peaks[tid]=peak;
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              for(uint s=64;s>0;s>>=1){
+                  if(tid<s){counts[tid]+=counts[tid+s];peaks[tid]=max(peaks[tid],peaks[tid+s]);}
+                  threadgroup_barrier(mem_flags::mem_threadgroup);
+              }
+              if(tid==0)stats[group.x]=uint2(counts[0],peaks[0]);
+          }
+          
+          constant float3 kY = float3(0.2627f,0.6780f,0.0593f);
+          inline float3 lookupCube(device const float4 *lut,uint n,float3 rgb) {
+              float3 p=clamp(rgb,0.0f,1.0f)*float(n-1);
+              uint3 a=uint3(p), b=min(a+1,uint3(n-1)); float3 t=p-float3(a);
+              float3 c00=mix(lut[a.x+n*(a.y+n*a.z)].xyz,lut[b.x+n*(a.y+n*a.z)].xyz,t.x);
+              float3 c10=mix(lut[a.x+n*(b.y+n*a.z)].xyz,lut[b.x+n*(b.y+n*a.z)].xyz,t.x);
+              float3 c01=mix(lut[a.x+n*(a.y+n*b.z)].xyz,lut[b.x+n*(a.y+n*b.z)].xyz,t.x);
+              float3 c11=mix(lut[a.x+n*(b.y+n*b.z)].xyz,lut[b.x+n*(b.y+n*b.z)].xyz,t.x);
+              return mix(mix(c00,c10,t.y),mix(c01,c11,t.y),t.z);
+          }
+          inline float3 toRGB(float y,float cb,float cr) {
+              float r=y+1.4746f*cr, b=y+1.8814f*cb;
+              return float3(r,(y-0.2627f*r-0.0593f*b)/0.6780f,b);
+          }
+          inline float guardWeight(float3 rgb,float y) {
+              float hi=max(rgb.r,max(rgb.g,rgb.b)), lo=min(rgb.r,min(rgb.g,rgb.b));
+              float shadow=smoothstep(0.015f,0.16f,y);
+              float highlight=1.0f-smoothstep(0.72f,0.985f,max(y,hi));
+              // Conservative warm-hue protection, not skin segmentation.
+              float warm=smoothstep(0.015f,0.09f,rgb.r-rgb.g)*smoothstep(0.005f,0.06f,rgb.g-rgb.b);
+              float saturation=hi-lo;
+              float skin=warm*(1.0f-smoothstep(0.23f,0.48f,saturation))*smoothstep(0.08f,0.24f,y);
+              return shadow*highlight*(1.0f-0.70f*skin);
+          }
+          
+          kernel void vz_surface_grade(texture2d<float,access::read> sy [[texture(0)]],texture2d<float,access::read> suv [[texture(1)]],texture2d<float,access::write> outY [[texture(2)]],texture2d<float,access::write> duv [[texture(3)]],device const float4 *lut [[buffer(0)]],constant uint4 &cfg [[buffer(1)]],uint2 xy [[thread_position_in_grid]]) {
+              uint w=cfg.x,h=cfg.y,n=cfg.z;
+              if (xy.x>=w/2 || xy.y>=h/2) return;
+              uint2 at[4]={xy*2,xy*2+uint2(1,0),xy*2+uint2(0,1),xy*2+uint2(1,1)};
+              ushort raw[4];
+              for (uint j=0;j<4;j++) raw[j]=vz_word(sy.read(at[j]).r);
+              float2 uvRaw=suv.read(xy).rg;
+              ushort ru=vz_word(uvRaw.x),rv=vz_word(uvRaw.y);
+              // Initialize unchanged output before any guard exits. One thread owns each block.
+              for (uint j=0;j<4;j++) outY.write(float4(float(raw[j])/65535.0f,0,0,1),at[j]);
+              duv.write(float4(float(ru)/65535.0f,float(rv)/65535.0f,0,1),xy);
+              if (cfg.w==0) return;
+              uint u=ru>>6,v=rv>>6;
+              if (u<64 || u>960 || v<64 || v>960) return;
+              float cb=(float(u)-512.0f)/896.0f,cr=(float(v)-512.0f)/896.0f;
+              float3 deltas[4]; float weights[4]; float chromaWeight=1.0f;
+              uint original[4];
+              for (uint j=0;j<4;j++) {
+                  uint code=raw[j]>>6; original[j]=code;
+                  if (code<64 || code>940) return;
+                  float y=(float(code)-64.0f)/876.0f;
+                  float3 rgb=toRGB(y,cb,cr);
+                  // Preserve excursions rather than clipping non-legal RGB into LUT domain.
+                  if (any(rgb<float3(-0.00001f)) || any(rgb>float3(1.00001f))) return;
+                  rgb=clamp(rgb,0.0f,1.0f);
+                  deltas[j]=lookupCube(lut,n,rgb)-rgb;
+                  weights[j]=guardWeight(rgb,y)*(float(cfg.w)/100.0f);
+                  chromaWeight=min(chromaWeight,weights[j]);
+              }
+              float2 sum=float2(0.0f);
+              for (uint j=0;j<4;j++) {
+                  float dy=dot(deltas[j],kY);
+                  uint yout=uint(clamp(round(float(original[j])+876.0f*dy*weights[j]),64.0f,940.0f));
+                  if (yout!=original[j]) outY.write(float4(float(yout<<6)/65535.0f,0,0,1),at[j]);
+                  sum+=float2((deltas[j].b-dy)/1.8814f,(deltas[j].r-dy)/1.4746f);
+              }
+              float2 delta=224.0f*sum*chromaWeight;
+              uint uout=uint(clamp(round(float(u)+delta.x),64.0f,960.0f)),vout=uint(clamp(round(float(v)+delta.y),64.0f,960.0f));
+              if (uout!=u || vout!=v) duv.write(float4(float(uout==u?ru:ushort(uout<<6))/65535.0f,float(vout==v?rv:ushort(vout<<6))/65535.0f,0,1),xy);
+          }
+          VZ_SOURCE
+      - name: Write SurfaceHostTests.cpp 1/1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          cat > "$out/source/SurfaceHostTests.cpp" <<'VZ_SOURCE'
+          #include <algorithm>
+          #include <cmath>
+          #include <cstdint>
+          #include <vector>
+          #include <cstdio>
+          #include <cstdlib>
+          extern "C" {
+          #include "detail.h"
+          }
+          using ushort=uint16_t; using std::clamp; using std::round;
+          struct uint2{int x,y;uint2(int x,int y):x(x),y(y){}};
+          struct FakeTexture{const ushort* data;int w;struct Value{float r;}; Value read(uint2 p) const{return {float(data[p.y*w+p.x])/65535.0f};}};
+          inline ushort vz_word(float x){return ushort(round(clamp(x,0.0f,1.0f)*65535.0f));}
+          inline int tex_vz_lo(int a,int b){return a<b?a:b;}
+          inline int tex_vz_hi(int a,int b){return a>b?a:b;}
+          inline int tex_vz_clamp(int a,int l,int r){return tex_vz_hi(l,tex_vz_lo(a,r));}
+          inline ushort vz_surface_pixel(FakeTexture src,int w,int h,int x,int y,int mode){
+              ushort original=vz_word(src.read(uint2(x,y)).r);
+              if(mode==0 || x<2 || y<2 || x>=w-2 || y>=h-2) return original;
+              int c=original>>6;
+              if(c<64||c>940)return original;
+              int a=vz_word(src.read(uint2(x-1,y)).r)>>6,b=vz_word(src.read(uint2(x+1,y)).r)>>6,t=vz_word(src.read(uint2(x,y-1)).r)>>6,z=vz_word(src.read(uint2(x,y+1)).r)>>6;
+              int mn=tex_vz_lo(c,tex_vz_lo(tex_vz_lo(a,b),tex_vz_lo(t,z))),mx=tex_vz_hi(c,tex_vz_hi(tex_vz_hi(a,b),tex_vz_hi(t,z)));
+              int f=c-(a+b+t+z+2)/4;
+              int m=c-((vz_word(src.read(uint2(x-2,y)).r)>>6)+(vz_word(src.read(uint2(x+2,y)).r)>>6)+(vz_word(src.read(uint2(x,y-2)).r)>>6)+(vz_word(src.read(uint2(x,y+2)).r)>>6)+2)/4;
+              int gate=tex_vz_clamp((mx-mn-6)*16,0,256);
+              int tone=tex_vz_lo(tex_vz_clamp((c-64)*4,0,256),tex_vz_clamp((940-c)*4,0,256));
+              const int fine[5]={0,70,110,155,200},mid[5]={0,25,45,65,85},limit[5]={0,5,8,12,16};
+              int delta=(f*fine[mode]+m*mid[mode])/256;
+              delta=(delta*gate)/256;delta=(delta*tone)/256;
+              delta=tex_vz_clamp(delta,-limit[mode],limit[mode]);
+              int q=tex_vz_clamp(c+delta,tex_vz_hi(64,mn),tex_vz_lo(940,mx));
+              return q==c?original:ushort(q<<6);
+          }
+          
+          
+          int main(){for(unsigned i=0;i<65536;i++)if(vz_word(float(i)/65535.0f)!=i)return 1;
+          uint32_t seed=9;uint64_t samples=0;int cases=0;
+          for(auto w:{2,4,7,16,31,128,3840})for(auto h:{2,5,17,64})for(int mode=0;mode<5;mode++){
+          std::vector<ushort> input(w*h),output(w*h);for(auto&v:input){seed=1664525u*seed+1013904223u;v=ushort(seed>>8);}uint64_t changed=0;int32_t peak=0;
+          if(vz_detail(input.data(),w*2,output.data(),w*2,w,h,mode,&changed,&peak)!=0)return 2;
+          FakeTexture t{input.data(),w};for(int y=0;y<h;y++)for(int x=0;x<w;x++){if(vz_surface_pixel(t,w,h,x,y,mode)!=output[y*w+x])return 3;samples++;}cases++;}
+          printf("PASS 65536 normalized word conversions; %d simulated texture stencil cases; %llu samples\n",cases,(unsigned long long)samples);}
+          VZ_SOURCE
+      - name: Run host tests and build unsigned iOS app
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vaguezen-f2e"
+          out="$GITHUB_WORKSPACE/dist-f2e"
+          app="$work/Payload/VagueZenReal.app"
+          mkdir -p "$app" "$out/source" "$out/audit"
+          exec > >(tee "$out/audit/build.log") 2>&1
+          xcodebuild -version > "$out/audit/toolchain.txt"
+          xcrun --sdk iphoneos --show-sdk-version >> "$out/audit/toolchain.txt"
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          python3 - "$app/Info.plist" <<'PY'
+          import plistlib,sys
+          with open(sys.argv[1],"wb") as f:
+              plistlib.dump({
+                  "CFBundleIdentifier":"org.vaguezen.realpreview",
+                  "CFBundleExecutable":"VagueZenReal",
+                  "CFBundleName":"VagueZenReal",
+                  "CFBundleDisplayName":"VagueZen Real",
+                  "CFBundlePackageType":"APPL",
+                  "CFBundleInfoDictionaryVersion":"6.0",
+                  "CFBundleDevelopmentRegion":"en",
+                  "CFBundleShortVersionString":"0.6.0",
+                  "CFBundleVersion":"5",
+                  "MinimumOSVersion":"17.0",
+                  "CFBundleSupportedPlatforms":["iPhoneOS"],
+                  "UIDeviceFamily":[1],
+                  "LSRequiresIPhoneOS":True,
+                  "UILaunchScreen":{},
+                  "UIFileSharingEnabled":True,
+                  "LSSupportsOpeningDocumentsInPlace":True,
+                  "UISupportedInterfaceOrientations":["UIInterfaceOrientationPortrait"]
+              },f)
+          PY
+          plutil -lint "$app/Info.plist"
+          # Portable parser, interpolation, color math and guard regression before iOS build.
+          swiftc -O "$out/source/LUT.swift" "$out/source/LUTTests.swift" -o "$work/lut-tests"
+          "$work/lut-tests" | tee "$out/audit/lut-tests.txt"
+          # Host C++ test uses exactly the integer core embedded in Metal runtime source.
+          clang -O3 -Wall -Wextra -Werror -c "$out/source/detail.c" -o "$work/detail-host.o"
+          clang++ -O3 -std=c++17 -Wall -Wextra -Werror "$out/source/DetailTests.cpp" "$work/detail-host.o" -o "$work/detail-tests"
+          "$work/detail-tests" | tee "$out/audit/detail-tests.txt"
+          clang++ -O3 -std=c++17 -Wall -Wextra -Werror "$out/source/SurfaceHostTests.cpp" "$work/detail-host.o" -o "$work/surface-tests"
+          "$work/surface-tests" | tee "$out/audit/surface-tests.txt"
+          cp "$out/source/grade.metal" "$out/source/detail.metal" "$out/source/detail_math.h" "$out/source/surface.metal" "$app/"
+          xcrun --sdk iphoneos clang -O3 -Wall -Wextra -Werror -target arm64-apple-ios17.0 -isysroot "$sdk" -c "$out/source/detail.c" -o "$work/detail.o"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O \
+            -target arm64-apple-ios17.0 -sdk "$sdk" \
+            -framework UIKit -framework AVFoundation -framework VideoToolbox \
+            -framework CoreMedia -framework CoreVideo -framework UniformTypeIdentifiers -framework Metal -framework IOSurface \
+            -import-objc-header "$out/source/detail.h" "$work/detail.o" \
+            "$out/source/LUT.swift" "$out/source/MetalGrade.swift" "$out/source/MetalDetail.swift" "$out/source/MetalSurface.swift" "$out/source/main.swift" -o "$app/VagueZenReal"
+          xcrun lipo "$app/VagueZenReal" -verify_arch arm64
+          xcrun otool -L "$app/VagueZenReal" > "$out/audit/dependencies.txt"
+          cp "$app/Info.plist" "$out/source/"
+          (cd "$work" && ditto -c -k --keepParent Payload "$out/VagueZenReal-F2E-unsigned.ipa")
+          unzip -tq "$out/VagueZenReal-F2E-unsigned.ipa"
+          (cd "$out" && shasum -a 256 VagueZenReal-F2E-unsigned.ipa source/main.swift source/Info.plist source/detail.c source/detail.h source/LUT.swift source/MetalGrade.swift source/grade.metal source/LUTTests.swift source/MetalDetail.swift source/detail_math.h source/detail.metal source/DetailTests.cpp source/MetalSurface.swift source/surface.metal source/SurfaceHostTests.cpp > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+          echo 'PASS host LUT and integer parity tests and unsigned iOS build only; Metal/iPhone runtime NOT_TESTED'
+      - name: Upload F2E app and source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-StageF2E-Real-Video-iOS
+          path: dist-f2e/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VagueZen-StageF2E-failure-diagnostics
+          path: dist-f2e/audit/
+          if-no-files-found: warn
+          retention-days: 7
